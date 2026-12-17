@@ -1,0 +1,53 @@
+[package]
+name = "ibconverter"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-only"
+description = "Converts TotalFreedomMod ban files to Plex's indefbans.yml"
+publish = false
+
+[[bin]]
+name = "IBConverter"
+path = "src/main.rs"
+
+[features]
+default = ["gui"]
+gui = ["dep:wry", "dep:tao", "dep:rfd", "dep:gtk", "dep:arboard", "dep:png", "dep:window-vibrancy"]
+
+[dependencies]
+foldhash = "0.2.0"
+memchr = "2"
+mimalloc = { version = "0.1.52", default-features = false }
+rayon = "1"
+rustc-hash = "2"
+saphyr-parser = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# The window
+arboard = { version = "3", optional = true, default-features = false, features = ["wayland-data-control"] }
+png = { version = "0.18", optional = true }
+tao = { version = "0.38", optional = true, default-features = false, features = ["rwh_06", "x11"] }
+wry = { version = "0.58", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.19", optional = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = { version = "0.18", optional = true, default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+window-vibrancy = { version = "0.8", optional = true }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(not(windows))'.dependencies]
+window-vibrancy = { version = "0.8", optional = true }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true

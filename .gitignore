@@ -1,17 +1,9 @@
-# Binaries
-IBConverter
-IBConverter.exe
-IBConverter-*
-*.exe
-*.out
-dist/
+# Build output
+/target
+/dist
 
 # Local sample ban files
 samples/
-
-# Test & coverage artifacts
-*.test
-coverage.out
 
 # IDE
 .idea/

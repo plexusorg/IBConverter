@@ -16,7 +16,7 @@ The files starting with `IBConverter-CLI` are for running it from a command line
 | --- | --- |
 | Windows | Windows 10 and 11, on x64 or ARM. It needs Microsoft WebView2, which Windows 11 already has. If it's missing, IBConverter offers to install it. |
 | Mac | macOS 13 Ventura or newer, on Intel or Apple Silicon. |
-| Linux | Any distribution with GTK 4.8 and WebKitGTK 2.40 or newer, on x64 or ARM, like Ubuntu 24.04+ and Debian 12+. |
+| Linux | Any distribution with GTK 3 and WebKitGTK 4.1, on x64 or ARM, like Ubuntu 22.04+ and Debian 12+. |
 
 The command line versions run on Windows 10 and 11, macOS 13 or newer, and any Linux.
 

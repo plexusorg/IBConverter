@@ -1,7 +1,29 @@
-import { Call, Events } from "/wails/runtime.js";
-
+// call asks the app to run a method, and resolves with what it returns. The app answers through
+// window.__ibc.reply, and sends events through window.__ibc.emit.
+const pending = new Map();
+const listeners = new Map();
+let nextCall = 0;
+window.__ibc = {
+  reply(id, ok, value) {
+    const p = pending.get(id);
+    pending.delete(id);
+    if (p) ok ? p.resolve(value) : p.reject(new Error(value));
+  },
+  emit(name, data) {
+    for (const cb of listeners.get(name) ?? []) cb({ data });
+  },
+};
 const call = (method, ...args) =>
-  Call.ByName(`github.com/plexusorg/IBConverter/internal/gui.Service.${method}`, ...args);
+  new Promise((resolve, reject) => {
+    const id = ++nextCall;
+    pending.set(id, { resolve, reject });
+    window.ipc.postMessage(JSON.stringify({ id, method, args }));
+  });
+const Events = {
+  On(name, cb) {
+    listeners.set(name, [...(listeners.get(name) ?? []), cb]);
+  },
+};
 
 const $ = (id) => document.getElementById(id);
 const input = $("input");
@@ -474,3 +496,5 @@ Events.On("file-loaded", (e) => {
   show(e.data, true);
 });
 Events.On("load-error", (e) => fail("open the file")(e.data));
+Events.On("drag", (e) => document.body.classList.toggle("file-drop-target-active", e.data));
+call("Ready");

@@ -20,7 +20,7 @@ Have a computer with an ARM chip, like a Snapdragon laptop or a Raspberry Pi? Ge
 | --- | --- |
 | Windows | Windows 10 and 11, on x64 or ARM. It needs Microsoft WebView2, which Windows 11 already has. If it's missing, IBConverter offers to install it. |
 | Mac | macOS 13 Ventura or newer, on Intel or Apple Silicon. |
-| Linux | Any distribution with GTK 4.8 and WebKitGTK 2.40 or newer, on x64 or ARM, like Ubuntu 24.04+ and Debian 12+. |
+| Linux | Any distribution with GTK 3 and WebKitGTK 4.1, on x64 or ARM, like Ubuntu 22.04+ and Debian 12+. |
 
 The command line versions run on Windows 10 and 11, macOS 13 or newer, and any Linux.
 
@@ -56,7 +56,7 @@ If Plex can't use something in your list, IBConverter fixes it or leaves it out,
 
 ## Problems?
 
-- **Nothing opens on Linux:** IBConverter needs GTK 4 and WebKitGTK 6. On Debian or Ubuntu, that's `sudo apt install libgtk-4-1 libwebkitgtk-6.0-4`. Open IBConverter from a terminal to see the command for other systems, or to convert without the window.
+- **Nothing opens on Linux:** IBConverter needs GTK 3 and WebKitGTK 4.1. On Debian or Ubuntu, that's `sudo apt install libwebkit2gtk-4.1-0`. On Fedora, it's `sudo dnf install webkit2gtk4.1`, and on Arch, `sudo pacman -S webkit2gtk-4.1`. To convert without the window, use the command line version, below.
 
 ## Running it on a server
 
@@ -73,9 +73,9 @@ That saves `indefbans.yml` in the folder you ran it from. Run `./ibconverter --h
 <details>
 <summary>Building it yourself</summary>
 
-You'll need [Go](https://go.dev/dl/) 1.26 or newer. That's all on Windows and Linux. On a Mac, also run `xcode-select --install`.
+You'll need [Rust](https://rustup.rs/). On Windows, the Rust installer also offers to install the Visual Studio build tools it needs. On a Mac, also run `xcode-select --install`. On Linux, install WebKitGTK's development files: on Debian or Ubuntu, that's `sudo apt install libwebkit2gtk-4.1-dev`.
 
-Then run `go tool task build`. The app ends up in `dist/`. On a Mac, `go tool task build:app` builds `IBConverter.app`. `go tool task build:cli` builds just the command line version, which needs only Go, even on a Mac. Run `go tool task` to see the rest.
+Then run `cargo build --release`. The app ends up in `target/release/`. On a Mac, `sh scripts/bundle-macos.sh target/release/IBConverter dev dist` wraps it in `dist/IBConverter.app`. `cargo build --release --no-default-features` builds just the command line version, which doesn't need WebKitGTK. `cargo test` runs the tests.
 
 </details>
 

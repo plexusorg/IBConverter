@@ -9,23 +9,31 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+
 jobs:
-  vet:
-    name: Vet
-    runs-on: ubuntu-latest
+  check:
+    name: Check
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: 'stable'
+      - name: Install Rust and the window's libraries
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev
 
-      - name: Run go vet
-        run: CGO_ENABLED=0 go vet -tags purego ./...
+      - name: Run clippy and tests
+        run: |
+          cargo clippy --release -- -D warnings
+          cargo test --release
 
-  build-desktop:
+  build:
     name: Build (${{ matrix.name }})
-    needs: vet
+    needs: check
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -37,71 +45,76 @@ jobs:
         include:
           - name: Windows
             os: windows-latest
-            goos: windows
-            goarch: amd64
-            artifact: IBConverter-Windows.exe
-            cgo: "0"
-            ldflags: "-H windowsgui"
+            gui: IBConverter-Windows.exe
+            cli: IBConverter-CLI-Windows.exe
           - name: Windows ARM
             os: windows-11-arm
-            goos: windows
-            goarch: arm64
-            artifact: IBConverter-Windows-ARM.exe
-            cgo: "0"
-            ldflags: "-H windowsgui"
+            gui: IBConverter-Windows-ARM.exe
+            cli: IBConverter-CLI-Windows-ARM.exe
           - name: Linux
-            os: ubuntu-latest
-            goos: linux
-            goarch: amd64
-            artifact: IBConverter-Linux
-            cgo: "0"
-            tags: ",purego"
+            os: ubuntu-22.04
+            gui: IBConverter-Linux
+            cli: IBConverter-CLI-Linux
+            cli-target: x86_64-unknown-linux-musl
           - name: Linux ARM
-            os: ubuntu-24.04-arm
-            goos: linux
-            goarch: arm64
-            artifact: IBConverter-Linux-ARM
-            cgo: "0"
-            tags: ",purego"
+            os: ubuntu-22.04-arm
+            gui: IBConverter-Linux-ARM
+            cli: IBConverter-CLI-Linux-ARM
+            cli-target: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: 'stable'
+      - name: Install Rust
+        shell: bash
+        run: sh scripts/install-rust.sh
+
+      - name: Install the window's libraries, and musl for the command line version
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev musl-tools
+          rustup target add "${{ matrix.cli-target }}"
 
       - name: Build
         shell: bash
-        env:
-          CGO_ENABLED: ${{ matrix.cgo }}
-          GOOS: ${{ matrix.goos }}
-          GOARCH: ${{ matrix.goarch }}
         run: |
           mkdir -p dist
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VERSION="${GITHUB_REF_NAME}"; else VERSION=canary; fi
-          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA::7} -X main.date=${BUILD_DATE} ${{ matrix.ldflags }}"
-          go build -tags production${{ matrix.tags }} -trimpath -ldflags="${LDFLAGS}" -o "dist/${{ matrix.artifact }}" .
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then export IBC_VERSION="${GITHUB_REF_NAME}"; else export IBC_VERSION=canary; fi
+          export IBC_COMMIT="${GITHUB_SHA::7}" IBC_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          exe=$([ "$RUNNER_OS" = Windows ] && echo .exe || true)
+          cargo build --release
+          cp "target/release/IBConverter$exe" "dist/${{ matrix.gui }}"
+          if [ -n "${{ matrix.cli-target }}" ]; then
+            # A static build, so it runs on any Linux.
+            cargo build --release --no-default-features --target "${{ matrix.cli-target }}"
+            cp "target/${{ matrix.cli-target }}/release/IBConverter" "dist/${{ matrix.cli }}"
+          else
+            cargo build --release --no-default-features --target-dir target/cli
+            cp "target/cli/release/IBConverter$exe" "dist/${{ matrix.cli }}"
+          fi
 
-      - name: Check that the binary runs
+      - name: Check that the binaries run
         shell: bash
         run: |
-          "./dist/${{ matrix.artifact }}" --version
+          "./dist/${{ matrix.gui }}" --version
+          "./dist/${{ matrix.cli }}" --version
 
       - name: Attest build provenance (SLSA)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: 'dist/${{ matrix.artifact }}'
+          subject-path: |
+            dist/${{ matrix.gui }}
+            dist/${{ matrix.cli }}
 
-      - name: Upload release asset
+      - name: Upload release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: asset-${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
+          name: asset-${{ matrix.gui }}
+          path: dist/*
 
   build-macos:
     name: Build (Mac)
-    needs: vet
+    needs: check
     runs-on: macos-latest
     permissions:
       contents: read
@@ -110,33 +123,28 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: 'stable'
+      - name: Install Rust
+        run: |
+          sh scripts/install-rust.sh
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Build for Apple Silicon and Intel
-        env:
-          CGO_ENABLED: "1"
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
           mkdir -p dist
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VERSION="${GITHUB_REF_NAME}"; else VERSION=canary; fi
-          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA::7} -X main.date=${BUILD_DATE}"
-          build() {
-            GOARCH="$1" CGO_CFLAGS="-arch $2 -mmacosx-version-min=13.0" CGO_LDFLAGS="-arch $2 -mmacosx-version-min=13.0" \
-              go build -tags production -trimpath -ldflags="${LDFLAGS}" -o "dist/IBConverter-$1" .
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then export IBC_VERSION="${GITHUB_REF_NAME}"; else export IBC_VERSION=canary; fi
+          export IBC_COMMIT="${GITHUB_SHA::7}" IBC_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          build() { # build <name> <cargo flags...>
+            name=$1
+            shift
+            for target in aarch64-apple-darwin x86_64-apple-darwin; do
+              cargo build --release --target "$target" --target-dir "target/$name" "$@"
+            done
+            lipo -create -output "dist/$name" target/"$name"/*/release/IBConverter
           }
-          build arm64 arm64
-          build amd64 x86_64
-          lipo -create -output dist/IBConverter dist/IBConverter-arm64 dist/IBConverter-amd64
-          sh scripts/bundle-macos.sh dist/IBConverter "${VERSION}" dist
+          build IBConverter
+          build IBConverter-CLI-Mac --no-default-features
+          sh scripts/bundle-macos.sh dist/IBConverter "${IBC_VERSION}" dist
           ditto -c -k --keepParent dist/IBConverter.app dist/IBConverter-Mac.zip
-
-          for arch in arm64 amd64; do
-            GOARCH="$arch" CGO_ENABLED=0 go build -tags nogui -trimpath -ldflags="${LDFLAGS}" -o "dist/IBConverter-cli-$arch" .
-          done
-          lipo -create -output dist/IBConverter-CLI-Mac dist/IBConverter-cli-arm64 dist/IBConverter-cli-amd64
           codesign --force --sign - dist/IBConverter-CLI-Mac
 
       - name: Check that the binaries run
@@ -159,54 +167,9 @@ jobs:
             dist/IBConverter-Mac.zip
             dist/IBConverter-CLI-Mac
 
-  build-headless-cli:
-    name: Build command line versions
-    needs: vet
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: 'stable'
-
-      - name: Build
-        shell: bash
-        env:
-          CGO_ENABLED: "0"
-        run: |
-          mkdir -p dist
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VERSION="${GITHUB_REF_NAME}"; else VERSION=canary; fi
-          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA::7} -X main.date=${BUILD_DATE}"
-          GOOS=linux GOARCH=amd64 go build -tags nogui -trimpath -ldflags="${LDFLAGS}" -o dist/IBConverter-CLI-Linux .
-          GOOS=linux GOARCH=arm64 go build -tags nogui -trimpath -ldflags="${LDFLAGS}" -o dist/IBConverter-CLI-Linux-ARM .
-          GOOS=windows GOARCH=amd64 go build -tags nogui -trimpath -ldflags="${LDFLAGS}" -o dist/IBConverter-CLI-Windows.exe .
-          GOOS=windows GOARCH=arm64 go build -tags nogui -trimpath -ldflags="${LDFLAGS}" -o dist/IBConverter-CLI-Windows-ARM.exe .
-          ./dist/IBConverter-CLI-Linux --version
-
-      - name: Attest build provenance (SLSA)
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/IBConverter-CLI-Linux
-            dist/IBConverter-CLI-Linux-ARM
-            dist/IBConverter-CLI-Windows.exe
-            dist/IBConverter-CLI-Windows-ARM.exe
-
-      - name: Upload release assets
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: asset-cli
-          path: dist/IBConverter-CLI-*
-
   release:
     name: Publish Immutable Release
-    needs: [ build-desktop, build-macos, build-headless-cli ]
+    needs: [ build, build-macos ]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:

@@ -12,27 +12,34 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  vet:
-    name: Vet
-    runs-on: ubuntu-latest
+  check:
+    name: Check
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: 'stable'
+      - name: Install Rust and the window's libraries
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev
 
-      - name: Run go vet
-        run: CGO_ENABLED=0 go vet -tags purego ./...
+      - name: Run clippy
+        run: |
+          cargo clippy --release -- -D warnings
+          cargo clippy --release --no-default-features -- -D warnings
+
+      - name: Run tests
+        run: cargo test --release
 
       - name: Build command line version
-        env:
-          CGO_ENABLED: "0"
         run: |
-          go vet -tags nogui ./...
-          go build -tags nogui -o IBConverter-cli .
-          ./IBConverter-cli --version
+          cargo build --release --no-default-features
+          target/release/IBConverter --version
 
   build:
     name: Build (${{ matrix.name }})
@@ -42,38 +49,38 @@ jobs:
       matrix:
         include:
           - name: Linux
-            os: ubuntu-latest
+            os: ubuntu-22.04
             output: IBConverter-Linux
-            cgo: "0"
-            tags: ",purego"
           - name: Mac
             os: macos-latest
             output: IBConverter-Mac
-            cgo: "1"
           - name: Windows
             os: windows-latest
             output: IBConverter-Windows.exe
-            cgo: "0"
-            ldflags: "-H windowsgui"
           - name: Windows ARM
             os: windows-11-arm
             output: IBConverter-Windows-ARM.exe
-            cgo: "0"
-            ldflags: "-H windowsgui"
+    env:
+      IBC_VERSION: canary
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version: 'stable'
+      - name: Install Rust
+        shell: bash
+        run: sh scripts/install-rust.sh
+
+      - name: Install the window's libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev
 
       - name: Build binary
         shell: bash
-        env:
-          CGO_ENABLED: ${{ matrix.cgo }}
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
-          go build -tags production${{ matrix.tags }} -trimpath -ldflags="-s -w -X main.version=canary -X main.commit=${GITHUB_SHA::7} ${{ matrix.ldflags }}" -o "${{ matrix.output }}" .
+          IBC_COMMIT=${GITHUB_SHA::7} cargo build --release
+          cp target/release/IBConverter$([ "$RUNNER_OS" = Windows ] && echo .exe) "${{ matrix.output }}"
 
       - name: Check that the binary runs
         shell: bash
