@@ -28,6 +28,9 @@ func Launcher(version string) func() error {
 }
 
 func run(version string) error {
+	if err := ensureWebView(); err != nil {
+		return err
+	}
 	assets, err := fs.Sub(frontend, "frontend")
 	if err != nil {
 		return err
