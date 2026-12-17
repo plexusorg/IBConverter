@@ -5,13 +5,35 @@ import "unsafe"
 // stringArena packs many short strings, like warnings and cleaned-up IPs, into shared 64 KB
 // blocks, so millions of them take a few allocations instead of millions.
 type stringArena struct {
-	buf []byte
+	buf    []byte
+	blocks [][]byte // reusable block pool when reset between streaming batches
+	next   int
+}
+
+func (a *stringArena) reset() {
+	a.next = 0
+	if len(a.blocks) > 0 {
+		a.buf = a.blocks[0][:0]
+		a.next = 1
+	} else {
+		a.buf = a.buf[:0]
+	}
 }
 
 func (a *stringArena) alloc(n int) []byte {
 	if n > cap(a.buf)-len(a.buf) {
-		sz := max(64<<10, n)
-		a.buf = make([]byte, 0, sz)
+		if a.next < len(a.blocks) && cap(a.blocks[a.next]) >= n {
+			a.buf = a.blocks[a.next][:0]
+			a.next++
+		} else {
+			sz := max(64<<10, n)
+			b := make([]byte, 0, sz)
+			a.buf = b
+			if len(a.blocks) < 16 {
+				a.blocks = append(a.blocks, b)
+				a.next = len(a.blocks)
+			}
+		}
 	}
 	off := len(a.buf)
 	a.buf = a.buf[:off+n]

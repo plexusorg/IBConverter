@@ -160,6 +160,7 @@ type preparedItem struct {
 	reason    string
 	message   string
 	hash      uint64
+	hash2     uint16
 	userOff   uint32
 	userLen   uint32
 	uuidOff   uint32
@@ -783,7 +784,18 @@ func clampInt(v, lo, hi int) int {
 // yaml.Unmarshal. It reports false if a part isn't a plain YAML mapping, so the caller can read
 // the file in one piece.
 func parseParts(parts []part) ([]*parsedChunk, formatDetector, bool) {
-	results := make([]*parsedChunk, len(parts))
+	var scratch []*parsedChunk
+	return parsePartsInto(&scratch, parts)
+}
+
+func parsePartsInto(scratch *[]*parsedChunk, parts []part) ([]*parsedChunk, formatDetector, bool) {
+	if len(*scratch) < len(parts) {
+		old := *scratch
+		grown := make([]*parsedChunk, len(parts))
+		copy(grown, old)
+		*scratch = grown
+	}
+	results := (*scratch)[:len(parts)]
 	var next atomic.Int64
 	var failed atomic.Bool
 	var wg sync.WaitGroup
@@ -794,7 +806,7 @@ func parseParts(parts []part) ([]*parsedChunk, formatDetector, bool) {
 				if i >= len(parts) {
 					return
 				}
-				if p, ok := fastParseYAMLPart(parts[i].data, parts[i].line-1); ok {
+				if p, ok := fastParseYAMLPartInto(results[i], parts[i].data, parts[i].line-1); ok {
 					results[i] = p
 					continue
 				}
@@ -803,7 +815,12 @@ func parseParts(parts []part) ([]*parsedChunk, formatDetector, bool) {
 					failed.Store(true)
 					return
 				}
-				p := &parsedChunk{}
+				p := results[i]
+				if p == nil {
+					p = &parsedChunk{}
+				} else {
+					p.reset()
+				}
 				if len(doc.Content) > 0 {
 					root := doc.Content[0]
 					if root.Kind != yaml.MappingNode {

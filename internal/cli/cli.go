@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"errors"
 	"flag"
 	"fmt"
@@ -200,69 +201,105 @@ type convertConfig struct {
 }
 
 func runConvert(cfg convertConfig, stdin io.Reader, stdout, stderr io.Writer) int {
-	var (
-		raw []byte
-		err error
-	)
-
-	if cfg.inputPath == "-" {
-		raw, err = io.ReadAll(stdin)
-		if err != nil {
-			printError(stderr, "couldn't read stdin: %v", err)
-			return 1
-		}
-	} else {
-		raw, err = os.ReadFile(cfg.inputPath)
-		if err != nil {
-			printError(stderr, "couldn't read %s: %v", cfg.inputPath, unwrapPath(err))
+	if !cfg.toStdout {
+		if err := checkOutputSafety(cfg.inputPath, cfg.outputPath, cfg.force); err != nil {
+			printError(stderr, "%v", err)
 			return 1
 		}
 	}
 
-	res, err := converter.Convert(raw, cfg.opts)
+	var in io.Reader
+	var inFile *os.File
+	if cfg.inputPath == "-" {
+		in = stdin
+	} else {
+		f, err := os.Open(cfg.inputPath)
+		if err != nil {
+			printError(stderr, "couldn't read %s: %v", cfg.inputPath, unwrapPath(err))
+			return 1
+		}
+		inFile = f
+		in = f
+	}
+	closeInput := func() {
+		if inFile != nil {
+			inFile.Close()
+			inFile = nil
+		}
+	}
+	defer closeInput()
+
+	var out io.Writer
+	var tmpFile *os.File
+	var tmpPath string
+	if cfg.toStdout {
+		out = stdout
+	} else {
+		dir := filepath.Dir(cfg.outputPath)
+		if dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				printError(stderr, "couldn't create %s: %v", dir, unwrapPath(err))
+				return 1
+			}
+		} else {
+			dir = "."
+		}
+		f, err := os.CreateTemp(dir, ".ibconverter-*.tmp")
+		if err != nil {
+			printError(stderr, "couldn't write %s: %v", cfg.outputPath, unwrapPath(err))
+			return 1
+		}
+		tmpFile = f
+		tmpPath = f.Name()
+		out = f
+	}
+	cleanupTmp := func() {
+		if tmpFile != nil {
+			tmpFile.Close()
+			tmpFile = nil
+		}
+		if tmpPath != "" {
+			os.Remove(tmpPath)
+			tmpPath = ""
+		}
+	}
+	defer cleanupTmp()
+
+	// Stream warnings straight to a log file once there are more than maxShownWarnings
+	// (or from the very first warning when --warnings-log is passed), so huge warning lists
+	// never accumulate in memory.
+	wlog := newCLIWarningLog(cfg)
+	defer wlog.abort()
+
+	res, err := converter.ConvertStream(in, out, converter.StreamOptions{
+		Options:     cfg.opts,
+		MaxWarnings: maxShownWarnings,
+		OnWarning:   wlog.write,
+		OnReset:     wlog.reset,
+	})
 	if err != nil {
 		printError(stderr, "couldn't convert the file: %v", err)
 		return 1
 	}
 
-	if cfg.toStdout {
-		if _, err := stdout.Write(res.YAML); err != nil {
-			printError(stderr, "couldn't write the output: %v", err)
-			return 1
-		}
-	} else {
-		if err := checkOutputSafety(cfg.inputPath, cfg.outputPath, cfg.force); err != nil {
-			printError(stderr, "%v", err)
-			return 1
-		}
-		if dir := filepath.Dir(cfg.outputPath); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				printError(stderr, "couldn't create %s: %v", dir, unwrapPath(err))
-				return 1
-			}
-		}
-		if err := os.WriteFile(cfg.outputPath, res.YAML, 0o644); err != nil {
+	// Close the input before renaming so --force overwriting the input file works on Windows.
+	closeInput()
+
+	if tmpFile != nil {
+		if err := tmpFile.Close(); err != nil {
 			printError(stderr, "couldn't write %s: %v", cfg.outputPath, unwrapPath(err))
 			return 1
 		}
+		tmpFile = nil
+		_ = os.Chmod(tmpPath, 0o644)
+		if err := os.Rename(tmpPath, cfg.outputPath); err != nil {
+			printError(stderr, "couldn't write %s: %v", cfg.outputPath, unwrapPath(err))
+			return 1
+		}
+		tmpPath = ""
 	}
 
-	var logPath string
-	var logErr error
-	if len(res.Warnings) > 0 && (cfg.warningsLog != "" || (!cfg.quiet && len(res.Warnings) > maxShownWarnings)) {
-		logPath = cfg.warningsLog
-		if logPath == "" {
-			if cfg.toStdout {
-				logPath = filepath.Join(os.TempDir(), "ibconverter-warnings.log")
-			} else {
-				logPath = defaultWarningsLogPath(cfg.outputPath)
-			}
-		}
-		if err := writeWarningsLogFile(logPath, res); err != nil {
-			logErr = err
-			logPath = ""
-		}
-	}
+	logPath, logErr := wlog.finish(res)
 
 	if !cfg.quiet {
 		// If the YAML is going to stdout, print the summary to stderr so it stays out of the output.
@@ -278,6 +315,136 @@ func runConvert(cfg convertConfig, stdin io.Reader, stdout, stderr io.Writer) in
 	return 0
 }
 
+type cliWarningLog struct {
+	targetPath string
+	threshold  int // open once warning count exceeds threshold (0 for explicit --warnings-log)
+	enabled    bool
+
+	seen     int
+	buffered []converter.Warning
+	file     *os.File
+	bw       *bufio.Writer
+	err      error
+}
+
+func newCLIWarningLog(cfg convertConfig) *cliWarningLog {
+	if cfg.warningsLog != "" {
+		return &cliWarningLog{
+			targetPath: cfg.warningsLog,
+			threshold:  0,
+			enabled:    true,
+		}
+	}
+	if cfg.quiet {
+		return &cliWarningLog{}
+	}
+	path := defaultWarningsLogPath(cfg.outputPath)
+	if cfg.toStdout {
+		path = filepath.Join(os.TempDir(), "ibconverter-warnings.log")
+	}
+	return &cliWarningLog{
+		targetPath: path,
+		threshold:  maxShownWarnings,
+		enabled:    true,
+	}
+}
+
+func (l *cliWarningLog) write(w converter.Warning) error {
+	if !l.enabled || l.err != nil {
+		return nil
+	}
+	l.seen++
+	if l.file == nil {
+		if l.seen <= l.threshold {
+			l.buffered = append(l.buffered, converter.Warning{
+				Entry:   strings.Clone(w.Entry),
+				Message: strings.Clone(w.Message),
+			})
+			return nil
+		}
+		if err := l.open(); err != nil {
+			l.err = err
+			l.buffered = nil
+			return nil
+		}
+	}
+	if err := converter.WriteWarningLine(l.bw, w); err != nil {
+		l.err = err
+	}
+	return nil
+}
+
+func (l *cliWarningLog) open() error {
+	if dir := filepath.Dir(l.targetPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	f, err := os.Create(l.targetPath)
+	if err != nil {
+		return err
+	}
+	bw := bufio.NewWriterSize(f, 64<<10)
+	if _, err := bw.WriteString("IBConverter warnings log\n\n"); err != nil {
+		f.Close()
+		os.Remove(l.targetPath)
+		return err
+	}
+	for _, w := range l.buffered {
+		if err := converter.WriteWarningLine(bw, w); err != nil {
+			f.Close()
+			os.Remove(l.targetPath)
+			return err
+		}
+	}
+	l.buffered = nil
+	l.file = f
+	l.bw = bw
+	return nil
+}
+
+func (l *cliWarningLog) reset() error {
+	l.seen = 0
+	l.buffered = l.buffered[:0]
+	if l.file != nil {
+		l.bw.Reset(l.file)
+		_ = l.file.Truncate(0)
+		_, _ = l.file.Seek(0, io.SeekStart)
+		_, _ = l.bw.WriteString("IBConverter warnings log\n\n")
+	}
+	return nil
+}
+
+func (l *cliWarningLog) finish(res *converter.StreamResult) (string, error) {
+	if l.file == nil {
+		return "", l.err
+	}
+	if l.err == nil {
+		l.err = converter.WriteWarningsSummary(l.bw, res.Format, res.Stats, res.WarningCount)
+	}
+	if l.err == nil {
+		l.err = l.bw.Flush()
+	}
+	closeErr := l.file.Close()
+	l.file = nil
+	l.bw = nil
+	if l.err != nil {
+		return "", l.err
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	return l.targetPath, nil
+}
+
+func (l *cliWarningLog) abort() {
+	if l.file != nil {
+		l.file.Close()
+		l.file = nil
+		os.Remove(l.targetPath)
+	}
+}
+
 func defaultWarningsLogPath(outputPath string) string {
 	ext := filepath.Ext(outputPath)
 	base := strings.TrimSuffix(outputPath, ext)
@@ -287,25 +454,7 @@ func defaultWarningsLogPath(outputPath string) string {
 	return base + "-warnings.log"
 }
 
-func writeWarningsLogFile(path string, res *converter.Result) error {
-	if dir := filepath.Dir(path); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
-	f, err := os.Create(path)
-	if err != nil {
-		return err
-	}
-	writeErr := converter.WriteWarningsLog(f, res)
-	closeErr := f.Close()
-	if writeErr != nil {
-		return writeErr
-	}
-	return closeErr
-}
-
-func printSummary(w io.Writer, res *converter.Result, savedTo, logPath string, logErr error) {
+func printSummary(w io.Writer, res *converter.StreamResult, savedTo, logPath string, logErr error) {
 	st := styleFor(w)
 	row := func(label, value string) {
 		fmt.Fprintf(w, "%s  %s\n", st.gray(fmt.Sprintf("%-9s", label)), value)
@@ -322,10 +471,10 @@ func printSummary(w io.Writer, res *converter.Result, savedTo, logPath string, l
 		row("Warnings", st.yellow(logPath))
 	}
 
-	if len(res.Warnings) == 0 {
+	if res.WarningCount == 0 {
 		return
 	}
-	fmt.Fprintf(w, "\n%s\n", st.yellow(converter.Plural(len(res.Warnings), "warning", "warnings")))
+	fmt.Fprintf(w, "\n%s\n", st.yellow(converter.Plural(res.WarningCount, "warning", "warnings")))
 	shown := res.Warnings[:min(len(res.Warnings), maxShownWarnings)]
 	width := 0
 	for _, warn := range shown {
@@ -336,7 +485,7 @@ func printSummary(w io.Writer, res *converter.Result, savedTo, logPath string, l
 		pad := max(0, width-utf8.RuneCountInString(warn.Entry))
 		fmt.Fprintf(w, "  %s%s  %s\n", st.cyan(warn.Entry), strings.Repeat(" ", pad), warn.Message)
 	}
-	if more := len(res.Warnings) - len(shown); more > 0 {
+	if more := res.WarningCount - len(shown); more > 0 {
 		fmt.Fprintf(w, "  %s\n", st.gray("...and "+converter.Count(more)+" more"))
 	}
 	if logErr != nil {

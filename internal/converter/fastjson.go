@@ -2,13 +2,14 @@ package converter
 
 import (
 	"fmt"
+	"io"
 	"strconv"
 	"strings"
 )
 
-// fastParseJSON reads a tfreedomorg JSON ban file, an object or a list of objects, straight into
-// bans. It returns false on a syntax error or anything unusual, so the caller can use parseWhole
-// instead.
+// fastParseJSON parses a tfreedomorg JSON ban file (object or array of objects) directly
+// from data without building a yaml.Node AST. Returns (nil, false) on any syntax error or
+// unsupported structure so the caller can fall back to parseWhole.
 func fastParseJSON(data []byte) (*parsedChunk, bool) {
 	sc := jsonScanner{data: data}
 	sc.skipWS()
@@ -55,44 +56,7 @@ func fastParseJSON(data []byte) (*parsedChunk, bool) {
 			if sc.pos >= len(sc.data) {
 				return nil, false
 			}
-			switch sc.data[sc.pos] {
-			case '{':
-				p.det.sawMapEntry = true
-				p.det.sawJSONObject = true
-				re, ok := sc.readBanObject(key, p, &tmpUsers, &tmpUUIDs, &tmpIPs)
-				if !ok {
-					return nil, false
-				}
-				p.entries = append(p.entries, re)
-			case '[':
-				p.det.sawListEntry = true
-				re := slabEntry{mapKey: key}
-				keyIsIP := false
-				if looksLikeIPCandidate(key) {
-					_, _, keyIsIP = ValidateAndNormalizeIP(key)
-				}
-				if keyIsIP {
-					re.ipOff = uint32(len(p.pool))
-					p.pool = append(p.pool, key)
-					re.ipLen = 1
-				} else {
-					re.userOff = uint32(len(p.pool))
-					p.pool = append(p.pool, key)
-					re.userLen = 1
-					re.ipOff = uint32(len(p.pool))
-				}
-				var ok bool
-				tmpIPs = tmpIPs[:0]
-				tmpIPs, ok = sc.readStringArray(tmpIPs)
-				if !ok {
-					return nil, false
-				}
-				if len(tmpIPs) > 0 {
-					p.pool = append(p.pool, tmpIPs...)
-					re.ipLen += uint32(len(tmpIPs))
-				}
-				p.entries = append(p.entries, re)
-			default:
+			if !sc.readObjectEntry(key, p, &tmpUsers, &tmpUUIDs, &tmpIPs) {
 				return nil, false
 			}
 			sc.skipWS()
@@ -124,20 +88,8 @@ func fastParseJSON(data []byte) (*parsedChunk, bool) {
 			if sc.pos >= len(sc.data) {
 				return nil, false
 			}
-			if sc.data[sc.pos] == '{' {
-				re, ok := sc.readBanObject("", p, &tmpUsers, &tmpUUIDs, &tmpIPs)
-				if !ok {
-					return nil, false
-				}
-				p.entries = append(p.entries, re)
-			} else {
-				if !sc.skipValue() {
-					return nil, false
-				}
-				p.warnings = append(p.warnings, Warning{
-					Entry:   "#" + strconv.Itoa(idx),
-					Message: "skipped an item in the list that isn't a ban",
-				})
+			if !sc.readArrayEntry(idx, p, &tmpUsers, &tmpUUIDs, &tmpIPs) {
+				return nil, false
 			}
 			sc.skipWS()
 			if sc.consume(',') {
@@ -160,9 +112,475 @@ func fastParseJSON(data []byte) (*parsedChunk, bool) {
 	return p, true
 }
 
+// streamJSON reads a JSON object or array of bans from r in bounded ~256 KB rolling buffers
+// and flushes every 8,192 entries through sc.processChunks, keeping RAM flat even on 100 MB+ JSON.
+func streamJSON(r io.Reader, sc *streamContext) error {
+	const batchEntries = 8192
+
+	js := jsonStream{
+		r:   r,
+		buf: make([]byte, 0, 256<<10),
+	}
+	if err := js.refill(); err != nil && err != io.EOF {
+		return err
+	}
+	js.skipWS()
+	if js.pos >= len(js.buf) {
+		return errNeedWholeParse
+	}
+
+	sc.det.isJSON = true
+	var tmpUsers, tmpUUIDs, tmpIPs []string
+
+	newBatch := func() *parsedChunk {
+		return &parsedChunk{
+			det:     formatDetector{isJSON: true},
+			entries: make([]slabEntry, 0, 256),
+			pool:    make([]string, 0, 512),
+		}
+	}
+
+	flush := func(p *parsedChunk) error {
+		sc.det.merge(p.det)
+		if len(p.entries) == 0 && len(p.warnings) == 0 {
+			return nil
+		}
+		return sc.processChunks([]*parsedChunk{p})
+	}
+
+	p := newBatch()
+	switch js.buf[js.pos] {
+	case '{':
+		js.pos++
+		js.skipWS()
+		if js.pos < len(js.buf) && js.buf[js.pos] == '}' {
+			js.pos++
+			js.skipWS()
+			if !js.atEOF() {
+				return errNeedWholeParse
+			}
+			return flush(p)
+		}
+		for {
+			js.compactIfNeeded()
+			js.skipWS()
+			elem, ok, err := js.readTopLevelObjectEntry()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errNeedWholeParse
+			}
+			sub := jsonScanner{data: elem.valBytes, arena: &js.arena}
+			if !sub.readObjectEntry(elem.key, p, &tmpUsers, &tmpUUIDs, &tmpIPs) {
+				return errNeedWholeParse
+			}
+			sub.skipWS()
+			if sub.pos != len(sub.data) {
+				return errNeedWholeParse
+			}
+			if len(p.entries) >= batchEntries {
+				if err := flush(p); err != nil {
+					return err
+				}
+				p = newBatch()
+				js.arena = stringArena{}
+			}
+			js.skipWS()
+			if js.consumeByte(',') {
+				continue
+			}
+			if js.consumeByte('}') {
+				break
+			}
+			return errNeedWholeParse
+		}
+
+	case '[':
+		js.pos++
+		p.det.sawJSONObject = true
+		js.skipWS()
+		if js.pos < len(js.buf) && js.buf[js.pos] == ']' {
+			js.pos++
+			js.skipWS()
+			if !js.atEOF() {
+				return errNeedWholeParse
+			}
+			return flush(p)
+		}
+		idx := 0
+		for {
+			idx++
+			js.compactIfNeeded()
+			js.skipWS()
+			valBytes, ok, err := js.readBalancedValue()
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errNeedWholeParse
+			}
+			sub := jsonScanner{data: valBytes, arena: &js.arena}
+			if !sub.readArrayEntry(idx, p, &tmpUsers, &tmpUUIDs, &tmpIPs) {
+				return errNeedWholeParse
+			}
+			sub.skipWS()
+			if sub.pos != len(sub.data) {
+				return errNeedWholeParse
+			}
+			if len(p.entries) >= batchEntries {
+				if err := flush(p); err != nil {
+					return err
+				}
+				p = newBatch()
+				js.arena = stringArena{}
+			}
+			js.skipWS()
+			if js.consumeByte(',') {
+				continue
+			}
+			if js.consumeByte(']') {
+				break
+			}
+			return errNeedWholeParse
+		}
+
+	default:
+		return errNeedWholeParse
+	}
+
+	js.skipWS()
+	if !js.atEOF() {
+		return errNeedWholeParse
+	}
+	return flush(p)
+}
+
+type jsonStream struct {
+	r     io.Reader
+	buf   []byte
+	pos   int
+	eof   bool
+	arena stringArena
+}
+
+func (js *jsonStream) refill() error {
+	if js.eof {
+		return io.EOF
+	}
+	if len(js.buf) == cap(js.buf) {
+		if js.pos > 0 {
+			n := copy(js.buf, js.buf[js.pos:])
+			js.buf = js.buf[:n]
+			js.pos = 0
+		} else {
+			newCap := max(256<<10, cap(js.buf)*2)
+			grown := make([]byte, len(js.buf), newCap)
+			copy(grown, js.buf)
+			js.buf = grown
+		}
+	}
+	n, err := js.r.Read(js.buf[len(js.buf):cap(js.buf)])
+	js.buf = js.buf[:len(js.buf)+n]
+	if err == io.EOF {
+		js.eof = true
+		return io.EOF
+	}
+	return err
+}
+
+func (js *jsonStream) compactIfNeeded() {
+	if js.pos >= cap(js.buf)/2 {
+		n := copy(js.buf, js.buf[js.pos:])
+		js.buf = js.buf[:n]
+		js.pos = 0
+	}
+}
+
+func (js *jsonStream) ensureByte() bool {
+	for js.pos >= len(js.buf) {
+		if js.eof {
+			return false
+		}
+		if err := js.refill(); err != nil && err != io.EOF {
+			return false
+		}
+	}
+	return true
+}
+
+func (js *jsonStream) atEOF() bool {
+	js.skipWS()
+	return !js.ensureByte()
+}
+
+func (js *jsonStream) skipWS() {
+	for {
+		for js.pos < len(js.buf) {
+			switch js.buf[js.pos] {
+			case ' ', '\t', '\n', '\r':
+				js.pos++
+			default:
+				return
+			}
+		}
+		if js.eof {
+			return
+		}
+		if err := js.refill(); err != nil && err != io.EOF {
+			return
+		}
+	}
+}
+
+func (js *jsonStream) consumeByte(c byte) bool {
+	if !js.ensureByte() {
+		return false
+	}
+	if js.buf[js.pos] == c {
+		js.pos++
+		return true
+	}
+	return false
+}
+
+type jsonObjectElem struct {
+	key      string
+	valBytes []byte
+}
+
+func (js *jsonStream) readTopLevelObjectEntry() (jsonObjectElem, bool, error) {
+	keyBytes, ok, err := js.readStringBytes()
+	if err != nil || !ok {
+		return jsonObjectElem{}, false, err
+	}
+	sc := jsonScanner{data: keyBytes, arena: &js.arena}
+	key, ok := sc.readString()
+	if !ok {
+		return jsonObjectElem{}, false, nil
+	}
+	key = fastTrimSpace(key)
+	if key == "" {
+		return jsonObjectElem{}, false, nil
+	}
+	js.skipWS()
+	if !js.consumeByte(':') {
+		return jsonObjectElem{}, false, nil
+	}
+	js.skipWS()
+	valBytes, ok, err := js.readBalancedValue()
+	if err != nil || !ok {
+		return jsonObjectElem{}, false, err
+	}
+	return jsonObjectElem{key: key, valBytes: valBytes}, true, nil
+}
+
+func (js *jsonStream) readStringBytes() ([]byte, bool, error) {
+	if !js.ensureByte() || js.buf[js.pos] != '"' {
+		return nil, false, nil
+	}
+	start := js.pos
+	i := start + 1
+	escaped := false
+	for {
+		for i < len(js.buf) {
+			c := js.buf[i]
+			if escaped {
+				escaped = false
+				i++
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				i++
+				continue
+			}
+			if c == '"' {
+				end := i + 1
+				js.pos = end
+				return js.buf[start:end], true, nil
+			}
+			if c < 0x20 {
+				return nil, false, nil
+			}
+			i++
+		}
+		if js.eof {
+			return nil, false, nil
+		}
+		delta := i - start
+		js.pos = start
+		if err := js.refill(); err != nil && err != io.EOF {
+			return nil, false, err
+		}
+		start = js.pos
+		i = start + delta
+	}
+}
+
+func (js *jsonStream) readBalancedValue() ([]byte, bool, error) {
+	if !js.ensureByte() {
+		return nil, false, nil
+	}
+	c0 := js.buf[js.pos]
+	if c0 != '{' && c0 != '[' {
+		// Scalar value (e.g. non-ban element in JSON array): scan until ',' or ']' or '}' or whitespace.
+		if c0 == '"' {
+			return js.readStringBytes()
+		}
+		start := js.pos
+		i := start
+		for {
+			for i < len(js.buf) {
+				switch js.buf[i] {
+				case ',', ']', '}', ' ', '\t', '\n', '\r':
+					js.pos = i
+					return js.buf[start:i], i > start, nil
+				}
+				i++
+			}
+			if js.eof {
+				js.pos = i
+				return js.buf[start:i], i > start, nil
+			}
+			delta := i - start
+			js.pos = start
+			if err := js.refill(); err != nil && err != io.EOF {
+				return nil, false, err
+			}
+			start = js.pos
+			i = start + delta
+		}
+	}
+
+	start := js.pos
+	i := start
+	depth := 0
+	inStr := false
+	escaped := false
+	for {
+		for i < len(js.buf) {
+			c := js.buf[i]
+			if inStr {
+				if escaped {
+					escaped = false
+				} else if c == '\\' {
+					escaped = true
+				} else if c == '"' {
+					inStr = false
+				}
+				i++
+				continue
+			}
+			switch c {
+			case '"':
+				inStr = true
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					end := i + 1
+					js.pos = end
+					return js.buf[start:end], true, nil
+				}
+			}
+			i++
+		}
+		if js.eof {
+			return nil, false, nil
+		}
+		delta := i - start
+		js.pos = start
+		if err := js.refill(); err != nil && err != io.EOF {
+			return nil, false, err
+		}
+		start = js.pos
+		i = start + delta
+	}
+}
+
 type jsonScanner struct {
-	data []byte
-	pos  int
+	data  []byte
+	pos   int
+	arena *stringArena // non-nil in streaming mode so strings survive buffer compaction
+}
+
+func (s *jsonScanner) makeString(b []byte) string {
+	if s.arena != nil {
+		return s.arena.clone(bytesToString(b))
+	}
+	return bytesToString(b)
+}
+
+func (s *jsonScanner) readObjectEntry(key string, p *parsedChunk, tmpUsers, tmpUUIDs, tmpIPs *[]string) bool {
+	if s.pos >= len(s.data) {
+		return false
+	}
+	switch s.data[s.pos] {
+	case '{':
+		p.det.sawMapEntry = true
+		p.det.sawJSONObject = true
+		re, ok := s.readBanObject(key, p, tmpUsers, tmpUUIDs, tmpIPs)
+		if !ok {
+			return false
+		}
+		p.entries = append(p.entries, re)
+		return true
+	case '[':
+		p.det.sawListEntry = true
+		re := slabEntry{mapKey: key}
+		keyIsIP := false
+		if looksLikeIPCandidate(key) {
+			_, _, keyIsIP = ValidateAndNormalizeIP(key)
+		}
+		if keyIsIP {
+			re.ipOff = uint32(len(p.pool))
+			p.pool = append(p.pool, key)
+			re.ipLen = 1
+		} else {
+			re.userOff = uint32(len(p.pool))
+			p.pool = append(p.pool, key)
+			re.userLen = 1
+			re.ipOff = uint32(len(p.pool))
+		}
+		var ok bool
+		*tmpIPs = (*tmpIPs)[:0]
+		*tmpIPs, ok = s.readStringArray(*tmpIPs)
+		if !ok {
+			return false
+		}
+		if len(*tmpIPs) > 0 {
+			p.pool = append(p.pool, *tmpIPs...)
+			re.ipLen += uint32(len(*tmpIPs))
+		}
+		p.entries = append(p.entries, re)
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *jsonScanner) readArrayEntry(idx int, p *parsedChunk, tmpUsers, tmpUUIDs, tmpIPs *[]string) bool {
+	if s.pos >= len(s.data) {
+		return false
+	}
+	if s.data[s.pos] == '{' {
+		re, ok := s.readBanObject("", p, tmpUsers, tmpUUIDs, tmpIPs)
+		if !ok {
+			return false
+		}
+		p.entries = append(p.entries, re)
+		return true
+	}
+	if !s.skipValue() {
+		return false
+	}
+	p.warnings = append(p.warnings, Warning{
+		Entry:   "#" + strconv.Itoa(idx),
+		Message: "skipped an item in the list that isn't a ban",
+	})
+	return true
 }
 
 func (s *jsonScanner) skipWS() {
@@ -198,7 +616,7 @@ func (s *jsonScanner) readString() (string, bool) {
 		c := d[i]
 		if c == '"' {
 			s.pos = i + 1
-			return bytesToString(d[start:i]), true
+			return s.makeString(d[start:i]), true
 		}
 		if c == '\\' {
 			return s.readEscapedString()
@@ -300,7 +718,7 @@ func (s *jsonScanner) readScalar() (val string, isNull bool, ok bool) {
 		if digits == 0 {
 			return "", false, false
 		}
-		return bytesToString(s.data[start:s.pos]), false, true
+		return s.makeString(s.data[start:s.pos]), false, true
 	}
 }
 

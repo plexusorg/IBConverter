@@ -107,6 +107,67 @@ type Result struct {
 	Stats    Stats
 }
 
+// StreamOptions configures ConvertStream.
+type StreamOptions struct {
+	Options
+	// MaxWarnings caps how many warnings are kept in StreamResult.Warnings.
+	// If <= 0, all warnings are kept in memory.
+	MaxWarnings int
+	// OnWarning, if non-nil, is called for every warning in document order
+	// (including warnings beyond MaxWarnings) so callers can stream them directly to a log file.
+	OnWarning func(Warning) error
+	// OnReset, if non-nil, is called if ConvertStream falls back to whole-file parsing after
+	// emitting warnings, so a streaming warning log can be cleared before replaying from the start.
+	OnReset func() error
+}
+
+// StreamResult summarizes a streaming conversion without holding the full YAML in memory.
+type StreamResult struct {
+	Format       Format
+	Warnings     []Warning
+	WarningCount int
+	Stats        Stats
+}
+
+// WriteWarningLine writes a single warning line in the log format.
+func WriteWarningLine(w *bufio.Writer, warn Warning) error {
+	if err := w.WriteByte('['); err != nil {
+		return err
+	}
+	if _, err := w.WriteString(warn.Entry); err != nil {
+		return err
+	}
+	if _, err := w.WriteString("] "); err != nil {
+		return err
+	}
+	if _, err := w.WriteString(warn.Message); err != nil {
+		return err
+	}
+	return w.WriteByte('\n')
+}
+
+// WriteWarningsSummary writes the conversion summary footer for a streamed warnings log.
+func WriteWarningsSummary(w *bufio.Writer, format Format, stats Stats, warningCount int) error {
+	if _, err := w.WriteString("\n---\n"); err != nil {
+		return err
+	}
+	if format != FormatUnknown {
+		if _, err := fmt.Fprintf(w, "Format: %s\n", format); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintf(w, "Converted: %s\n", stats.Summary()); err != nil {
+		return err
+	}
+	if stats.SkippedExpired > 0 {
+		if _, err := fmt.Fprintf(w, "Skipped expired: %s\n", Count(stats.SkippedExpired)); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintf(w, "Warnings: %s\n", Count(warningCount))
+	return err
+}
+
 // WriteWarningsLog writes a short summary and then every warning in res to w.
 func WriteWarningsLog(w io.Writer, res *Result) error {
 	bw := bufio.NewWriterSize(w, 64<<10)
@@ -120,11 +181,9 @@ func WriteWarningsLog(w io.Writer, res *Result) error {
 	}
 	fmt.Fprintf(bw, "Warnings: %s\n\n", Count(len(res.Warnings)))
 	for _, warn := range res.Warnings {
-		bw.WriteByte('[')
-		bw.WriteString(warn.Entry)
-		bw.WriteString("] ")
-		bw.WriteString(warn.Message)
-		bw.WriteByte('\n')
+		if err := WriteWarningLine(bw, warn); err != nil {
+			return err
+		}
 	}
 	return bw.Flush()
 }

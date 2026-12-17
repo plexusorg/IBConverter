@@ -49,15 +49,41 @@ func (p *parsedChunk) addExpiry(t time.Time) int32 {
 	return int32(len(p.expiries))
 }
 
+func (p *parsedChunk) reset() {
+	p.det = formatDetector{}
+	clear(p.entries)
+	p.entries = p.entries[:0]
+	clear(p.pool)
+	p.pool = p.pool[:0]
+	p.expiries = p.expiries[:0]
+	clear(p.warnings)
+	p.warnings = p.warnings[:0]
+}
+
 // fastParseYAMLPart reads a block-style YAML mapping straight into bans, without building a
 // yaml.Node tree. It returns false for anything it can't read exactly the way yaml.Unmarshal
 // would, so the caller can use yaml.Unmarshal instead.
 func fastParseYAMLPart(data []byte, lineOffset int) (*parsedChunk, bool) {
+	return fastParseYAMLPartInto(nil, data, lineOffset)
+}
+
+func fastParseYAMLPartInto(dst *parsedChunk, data []byte, lineOffset int) (*parsedChunk, bool) {
 	// Guess the number of bans (about 44 bytes each in a dense file) so the slices grow once.
 	estEntries := max(16, len(data)/44)
-	p := &parsedChunk{
-		entries: make([]slabEntry, 0, estEntries),
-		pool:    make([]string, 0, estEntries*3),
+	p := dst
+	if p == nil {
+		p = &parsedChunk{
+			entries: make([]slabEntry, 0, estEntries),
+			pool:    make([]string, 0, estEntries*3),
+		}
+	} else {
+		p.reset()
+		if cap(p.entries) < estEntries {
+			p.entries = make([]slabEntry, 0, estEntries)
+		}
+		if cap(p.pool) < estEntries*3 {
+			p.pool = make([]string, 0, estEntries*3)
+		}
 	}
 
 	var sc yamlLineScanner

@@ -34,6 +34,7 @@ func run(version string) error {
 	}
 
 	svc := &Service{}
+	defer svc.Close()
 	app := application.New(application.Options{
 		Name:     "IBConverter",
 		Icon:     icon,
