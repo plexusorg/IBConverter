@@ -10,6 +10,16 @@ If your Windows laptop has an ARM chip, like a Snapdragon, get [IBConverter-Wind
 
 The files starting with `IBConverter-CLI` are for running it from a command line, like on a server with no screen.
 
+### Compatibility
+
+| Your computer | Works on |
+| --- | --- |
+| Windows | Windows 10 and 11, on x64 or ARM. It needs Microsoft WebView2, which Windows 11 already has. If it's missing, IBConverter offers to install it. |
+| Mac | macOS 12 Monterey or newer, on Intel or Apple Silicon. |
+| Linux | Any distribution with GTK 4.8 and WebKitGTK 2.40 or newer, on x64 or ARM, like Ubuntu 24.04+ and Debian 12+. |
+
+The command line versions run on Windows 10 and 11, macOS 12 or newer, and any Linux.
+
 ### Opening it on Windows
 
 There's nothing to install. The first time you open it, Windows may say **Windows protected your PC**. Click **More info**, then **Run anyway**.

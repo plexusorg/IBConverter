@@ -14,6 +14,16 @@ Moving from TotalFreedomMod to Plex? IBConverter turns your old ban list into a 
 
 Have a computer with an ARM chip, like a Snapdragon laptop or a Raspberry Pi? Get the ARM version from the [downloads page](https://github.com/plexusorg/IBConverter/releases/latest).
 
+## Compatibility
+
+| Your computer | Works on |
+| --- | --- |
+| Windows | Windows 10 and 11, on x64 or ARM. It needs Microsoft WebView2, which Windows 11 already has. If it's missing, IBConverter offers to install it. |
+| Mac | macOS 12 Monterey or newer, on Intel or Apple Silicon. |
+| Linux | Any distribution with GTK 4.8 and WebKitGTK 2.40 or newer, on x64 or ARM, like Ubuntu 24.04+ and Debian 12+. |
+
+The command line versions run on Windows 10 and 11, macOS 12 or newer, and any Linux.
+
 ## Opening it for the first time
 
 **Windows:** the first time you open it, Windows may say **Windows protected your PC**. Click **More info**, then **Run anyway**.
