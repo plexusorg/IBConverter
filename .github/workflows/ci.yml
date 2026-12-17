@@ -80,7 +80,7 @@ jobs:
         run: |
           go build -tags production -trimpath -ldflags="-s -w -X main.version=ci -X main.commit=${GITHUB_SHA::7} ${{ matrix.ldflags }}" -o "${{ matrix.output }}" .
 
-      - name: Smoke test CLI
+      - name: Check that the binary runs
         shell: bash
         run: |
           "./${{ matrix.output }}" --version

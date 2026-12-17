@@ -47,21 +47,18 @@ jobs:
             artifact: IBConverter-windows-amd64.exe
             cgo: "0"
             ldflags: "-H windowsgui"
-            smoke_test: true
           - name: Linux amd64
             os: ubuntu-latest
             goos: linux
             goarch: amd64
             artifact: IBConverter-linux-amd64
             cgo: "1"
-            smoke_test: true
           - name: Linux arm64
             os: ubuntu-24.04-arm
             goos: linux
             goarch: arm64
             artifact: IBConverter-linux-arm64
             cgo: "1"
-            smoke_test: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -88,8 +85,7 @@ jobs:
           LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA::7} -X main.date=${BUILD_DATE} ${{ matrix.ldflags }}"
           go build -tags production -trimpath -ldflags="${LDFLAGS}" -o "dist/${{ matrix.artifact }}" .
 
-      - name: Smoke test binary
-        if: matrix.smoke_test
+      - name: Check that the binary runs
         shell: bash
         run: |
           "./dist/${{ matrix.artifact }}" --version
@@ -145,7 +141,7 @@ jobs:
           lipo -create -output dist/IBConverter-macos-cli dist/IBConverter-cli-arm64 dist/IBConverter-cli-amd64
           codesign --force --sign - dist/IBConverter-macos-cli
 
-      - name: Smoke test binaries
+      - name: Check that the binaries run
         run: |
           dist/IBConverter.app/Contents/MacOS/IBConverter --version
           dist/IBConverter-macos-cli --version
