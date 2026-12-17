@@ -1,5 +1,8 @@
-//! What the window does: converting, and showing large files a screenful at a time.
+//! What the window does: converting, and showing large files a screenful at a time. Small files
+//! are kept in memory, and big ones on disk, so a huge file needs little memory.
 
+use std::fs::File;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -8,7 +11,7 @@ use crate::convert::{self, Format, Options, Report, WarningLog};
 
 /// The largest file shown in an editable text box. Bigger ones are shown in the line viewer,
 /// which only asks for the lines on screen.
-const EDITABLE_LIMIT: usize = 256 << 10;
+const EDITABLE_LIMIT: u64 = 256 << 10;
 /// How many lines a View carries for the line viewer, so the first screen needs no extra request.
 const INITIAL_LINES: usize = 256;
 /// The most lines one GetLines call returns.
@@ -16,14 +19,56 @@ const MAX_LINES_PER_REQUEST: usize = 1000;
 /// How many warnings the Warnings dialog lists. The rest go to a log file.
 const MAX_SHOWN_WARNINGS: usize = 500;
 
+/// A text in memory, or in a file with an index of its lines.
+enum Text {
+    Memory(Vec<u8>),
+    File { path: PathBuf, index: LineIndex, temp: bool },
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Text::Memory(Vec::new())
+    }
+}
+
+impl Drop for Text {
+    fn drop(&mut self) {
+        if let Text::File { path, temp: true, .. } = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Text {
+    fn index(&self) -> Option<&LineIndex> {
+        match self {
+            Text::File { index, .. } => Some(index),
+            Text::Memory(_) => None,
+        }
+    }
+
+    /// The whole text.
+    fn read(&self) -> io::Result<Vec<u8>> {
+        match self {
+            Text::Memory(b) => Ok(b.clone()),
+            Text::File { path, .. } => std::fs::read(path),
+        }
+    }
+
+    fn lines(&self, start: usize, count: usize) -> io::Result<(usize, usize, String)> {
+        match self {
+            Text::File { path, index, .. } => index.slice(&mut File::open(path)?, start, count),
+            Text::Memory(b) => LineIndex::new(&mut &b[..])?.slice(&mut Cursor::new(b), start, count),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Service {
-    input: Vec<u8>,
-    input_index: Option<LineIndex>,
+    input: Text,
     pub name: String,
     opts: Options,
-    output: Vec<u8>,
-    output_index: Option<LineIndex>,
+    output: Text,
     report: Option<Report>,
     warnings_log: Option<PathBuf>,
 }
@@ -58,7 +103,7 @@ pub struct LineSlice {
 impl Service {
     /// Converts text typed or pasted into the input box.
     pub fn convert_text(&mut self, text: String, opts: Options) -> View {
-        (self.input, self.input_index, self.name, self.opts) = (text.into_bytes(), None, String::new(), opts);
+        (self.input, self.name, self.opts) = (Text::Memory(text.into_bytes()), String::new(), opts);
         self.convert()
     }
 
@@ -67,23 +112,30 @@ impl Service {
         self.opts = opts;
         let mut v = self.convert();
         v.name = self.name.clone();
-        if let Some(idx) = &self.input_index {
+        if let Some(idx) = self.input.index() {
             (v.input_virtual, v.input_lines) = (true, idx.lines);
         }
         v
     }
 
-    /// Opens a ban file and converts it.
+    /// Opens a ban file and converts it. A big one stays on disk.
     pub fn load(&mut self, path: &Path) -> Result<View, String> {
-        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
         self.name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.input_index = (data.len() > EDITABLE_LIMIT).then(|| LineIndex::new(&data));
-        self.input = data;
+        self.input = if size > EDITABLE_LIMIT {
+            let index = LineIndex::new(&mut File::open(path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            Text::File { path: path.into(), index, temp: false }
+        } else {
+            Text::Memory(std::fs::read(path).map_err(|e| e.to_string())?)
+        };
         let mut v = self.convert();
         v.name = self.name.clone();
-        match &self.input_index {
-            Some(idx) => (v.input_virtual, v.input_lines, v.input) = (true, idx.lines, idx.slice(&self.input, 0, INITIAL_LINES).2),
-            None => v.input = String::from_utf8_lossy(&self.input).into_owned(),
+        match &self.input {
+            Text::File { index, .. } => {
+                (v.input_virtual, v.input_lines) = (true, index.lines);
+                v.input = self.input.lines(0, INITIAL_LINES).map_err(|e| e.to_string())?.2;
+            }
+            Text::Memory(b) => v.input = String::from_utf8_lossy(b).into_owned(),
         }
         Ok(v)
     }
@@ -93,16 +145,32 @@ impl Service {
     }
 
     pub fn get_lines(&self, pane: &str, start: usize, count: usize) -> LineSlice {
-        let (data, idx) = match pane {
-            "input" => (&self.input, &self.input_index),
-            _ => (&self.output, &self.output_index),
+        let text = if pane == "input" { &self.input } else { &self.output };
+        let (start, count, text) = match text.index() {
+            Some(_) => text.lines(start, count.min(MAX_LINES_PER_REQUEST)).unwrap_or_default(),
+            None => (0, 0, String::new()),
         };
-        let (start, count, text) = idx.as_ref().map_or((0, 0, String::new()), |i| i.slice(data, start, count.min(MAX_LINES_PER_REQUEST)));
         LineSlice { start, count, text }
     }
 
-    pub fn output(&self) -> &[u8] {
-        &self.output
+    /// The converted file.
+    pub fn output(&self) -> io::Result<Vec<u8>> {
+        self.output.read()
+    }
+
+    /// Saves the converted file at path.
+    pub fn save_output(&self, path: &Path) -> io::Result<()> {
+        match &self.output {
+            Text::Memory(b) => std::fs::write(path, b),
+            Text::File { path: from, .. } => std::fs::copy(from, path).map(|_| ()),
+        }
+    }
+
+    pub fn has_output(&self) -> bool {
+        match &self.output {
+            Text::Memory(b) => !b.is_empty(),
+            Text::File { .. } => true,
+        }
     }
 
     /// The warnings log, writing one if there isn't one yet.
@@ -117,20 +185,46 @@ impl Service {
     }
 
     fn convert(&mut self) -> View {
-        (self.output, self.output_index, self.report, self.warnings_log) = (Vec::new(), None, None, None);
-        if self.input.trim_ascii().is_empty() {
-            return View::default();
+        (self.output, self.report, self.warnings_log) = (Text::default(), None, None);
+        match self.try_convert() {
+            Ok(v) => v,
+            Err(error) => View { error, ..View::default() },
         }
-        let mut log = WarningLog::new(temp_dir().join(convert::warnings_log_name(&self.name)), MAX_SHOWN_WARNINGS);
-        let res = convert::convert(&self.input, &mut self.output, &self.opts, MAX_SHOWN_WARNINGS, &mut |w| {
-            log.write(w);
-            Ok(())
-        });
-        let report = match res {
-            Ok(r) => r,
-            Err(e) => return View { error: e, ..View::default() },
+    }
+
+    fn try_convert(&mut self) -> Result<View, String> {
+        let mut log = Some(WarningLog::new(temp_dir().join(convert::warnings_log_name(&self.name)), MAX_SHOWN_WARNINGS));
+        let report = match &self.input {
+            Text::Memory(b) if b.trim_ascii().is_empty() => return Ok(View::default()),
+            Text::Memory(b) => {
+                let mut out = Vec::new();
+                let r = convert::convert(&mut Cursor::new(b), &mut out, &self.opts, MAX_SHOWN_WARNINGS, &mut log)?;
+                self.output = Text::Memory(out);
+                r
+            }
+            Text::File { path, .. } => {
+                // A big file is converted to a temporary file, unless it turns out to be small.
+                std::fs::create_dir_all(temp_dir()).map_err(|e| e.to_string())?;
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tmp = temp_dir().join(format!("output-{}-{n}.yml", std::process::id()));
+                let mut out = File::options().read(true).write(true).create(true).truncate(true).open(&tmp).map_err(|e| e.to_string())?;
+                let r = convert::convert(&mut File::open(path).map_err(|e| e.to_string())?, &mut out, &self.opts, MAX_SHOWN_WARNINGS, &mut log);
+                let r = r.inspect_err(|_| drop(std::fs::remove_file(&tmp)))?;
+                out.rewind().map_err(|e| e.to_string())?;
+                if out.metadata().map_err(|e| e.to_string())?.len() <= EDITABLE_LIMIT {
+                    let mut b = Vec::new();
+                    out.read_to_end(&mut b).map_err(|e| e.to_string())?;
+                    let _ = std::fs::remove_file(&tmp);
+                    self.output = Text::Memory(b);
+                } else {
+                    let index = LineIndex::new(&mut out).map_err(|e| e.to_string())?;
+                    self.output = Text::File { path: tmp, index, temp: true };
+                }
+                r
+            }
         };
-        self.warnings_log = log.finish(&report).ok().flatten();
+        self.warnings_log = log.and_then(|l| l.finish(&report).ok().flatten());
         let mut v = View {
             summary: format!("Converted {}", report.stats.summary()),
             warnings: report.warnings.iter().map(ToString::to_string).collect(),
@@ -142,15 +236,15 @@ impl Service {
         if report.stats.skipped_expired > 0 {
             v.summary += &format!(", skipped {}", convert::plural(report.stats.skipped_expired, "expired ban", "expired bans"));
         }
-        if self.output.len() > EDITABLE_LIMIT {
-            let idx = LineIndex::new(&self.output);
-            (v.yaml_virtual, v.yaml_lines, v.yaml) = (true, idx.lines, idx.slice(&self.output, 0, INITIAL_LINES).2);
-            self.output_index = Some(idx);
-        } else {
-            v.yaml = String::from_utf8_lossy(&self.output).into_owned();
+        match &self.output {
+            Text::File { index, .. } => {
+                (v.yaml_virtual, v.yaml_lines) = (true, index.lines);
+                v.yaml = self.output.lines(0, INITIAL_LINES).map_err(|e| e.to_string())?.2;
+            }
+            Text::Memory(b) => v.yaml = String::from_utf8_lossy(b).into_owned(),
         }
         self.report = Some(report);
-        v
+        Ok(v)
     }
 }
 
@@ -158,42 +252,64 @@ fn temp_dir() -> PathBuf {
     std::env::temp_dir().join("IBConverter")
 }
 
-/// Where every 64th line of a big text starts, to find any line quickly.
+/// Where every 64th line of a big text starts, to find any line quickly. A million lines take
+/// about 125 KB.
 struct LineIndex {
-    checkpoints: Vec<usize>,
+    checkpoints: Vec<u64>,
     lines: usize,
 }
 
 const BLOCK: usize = 64;
 
 impl LineIndex {
-    fn new(data: &[u8]) -> LineIndex {
-        let mut checkpoints = vec![0];
-        let mut lines = 0;
-        for nl in memchr::memchr_iter(b'\n', data) {
-            lines += 1;
-            if lines % BLOCK == 0 && nl + 1 < data.len() {
-                checkpoints.push(nl + 1);
+    fn new(src: &mut impl Read) -> io::Result<LineIndex> {
+        let (mut checkpoints, mut lines, mut offset, mut last) = (vec![0], 0, 0u64, b'\n');
+        let mut buf = vec![0; 256 << 10];
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
             }
+            for nl in memchr::memchr_iter(b'\n', &buf[..n]) {
+                lines += 1;
+                if lines % BLOCK == 0 {
+                    checkpoints.push(offset + nl as u64 + 1);
+                }
+            }
+            (offset, last) = (offset + n as u64, buf[n - 1]);
         }
         // A final newline ends the last line rather than starting an empty one.
-        let lines = if data.last() == Some(&b'\n') { lines.max(1) } else { lines + 1 };
-        LineIndex { checkpoints, lines }
+        if checkpoints.last() == Some(&offset) && offset > 0 {
+            checkpoints.pop();
+        }
+        let lines = if last == b'\n' { lines.max(1) } else { lines + 1 };
+        Ok(LineIndex { checkpoints, lines })
     }
 
     /// Up to count lines from start, joined by \n, with the start and count it used.
-    fn slice(&self, data: &[u8], start: usize, count: usize) -> (usize, usize, String) {
+    fn slice(&self, src: &mut (impl Read + Seek), start: usize, count: usize) -> io::Result<(usize, usize, String)> {
         if start >= self.lines || count == 0 {
-            return (start.min(self.lines), 0, String::new());
+            return Ok((start.min(self.lines), 0, String::new()));
         }
         let count = count.min(self.lines - start);
         let block = (start / BLOCK).min(self.checkpoints.len() - 1);
-        let mut lines = memchr::memchr_iter(b'\n', &data[self.checkpoints[block]..]).map(|i| self.checkpoints[block] + i + 1);
-        let skip = start - block * BLOCK;
-        let from = if skip == 0 { self.checkpoints[block] } else { lines.nth(skip - 1).unwrap_or(data.len()) };
+        src.seek(SeekFrom::Start(self.checkpoints[block]))?;
+        // Read until the lines wanted have all arrived.
+        let (skip, mut data, mut newlines) = (start - block * BLOCK, Vec::new(), 0);
+        let mut chunk = vec![0; 64 << 10];
+        while newlines < skip + count {
+            let n = src.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            newlines += memchr::memchr_iter(b'\n', &chunk[..n]).count();
+            data.extend_from_slice(&chunk[..n]);
+        }
+        let mut lines = memchr::memchr_iter(b'\n', &data).map(|i| i + 1);
+        let from = if skip == 0 { 0 } else { lines.nth(skip - 1).unwrap_or(data.len()) };
         let to = lines.nth(count - 1).unwrap_or(data.len());
         let text = String::from_utf8_lossy(&data[from..to]);
         let text = text.strip_suffix('\n').unwrap_or(&text);
-        (start, count, text.strip_suffix('\r').unwrap_or(text).replace("\r\n", "\n"))
+        Ok((start, count, text.strip_suffix('\r').unwrap_or(text).replace("\r\n", "\n")))
     }
 }

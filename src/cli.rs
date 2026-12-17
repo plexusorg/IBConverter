@@ -1,7 +1,7 @@
 //! The command line.
 
 use std::fs::{self, File};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use crate::convert::{self, Options, Report, WarningLog};
@@ -201,12 +201,17 @@ fn try_convert(cfg: &Config) -> Result<(), String> {
     if !cfg.to_stdout && !cfg.force && input_path != "-" && same_file(Path::new(input_path), Path::new(output_path)) {
         return Err(format!("{output_path:?} is the input file; pick a different output path with -o, or pass --force to overwrite it"));
     }
-    let input = if input_path == "-" {
-        let mut buf = Vec::new();
-        io::stdin().lock().read_to_end(&mut buf).map_err(|e| format!("couldn't read stdin: {}", os_error(&e)))?;
-        buf
+    // The file is read a batch at a time. Stdin is saved to a temporary file first, since a few
+    // files have to be read twice.
+    // (The copy is deleted after input is closed, since bindings drop last to first.)
+    let (_stdin_copy, mut input) = if input_path == "-" {
+        let cant = |e: io::Error| format!("couldn't read stdin: {}", os_error(&e));
+        let tmp = TempFile(std::env::temp_dir().join(format!("ibconverter-stdin-{}.tmp", std::process::id())));
+        let mut f = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&tmp.0).map_err(cant)?;
+        io::copy(&mut io::stdin().lock(), &mut f).and_then(|_| f.rewind()).map_err(cant)?;
+        (Some(tmp), f)
     } else {
-        fs::read(input_path).map_err(|e| format!("couldn't read {input_path}: {}", os_error(&e)))?
+        (None, File::open(input_path).map_err(|e| format!("couldn't read {input_path}: {}", os_error(&e)))?)
     };
 
     // Warnings go to a log file once there are more than the summary shows, or from the first
@@ -217,15 +222,9 @@ fn try_convert(cfg: &Config) -> Result<(), String> {
         (None, false) if cfg.to_stdout => Some(WarningLog::new(std::env::temp_dir().join("ibconverter-warnings.log"), MAX_SHOWN_WARNINGS)),
         (None, false) => Some(WarningLog::new(Path::new(output_path).with_file_name(convert::warnings_log_name(output_path)), MAX_SHOWN_WARNINGS)),
     };
-    let mut on_warning = |w: &convert::Warning| {
-        if let Some(l) = &mut log {
-            l.write(w);
-        }
-        Ok(())
-    };
 
     let report = if cfg.to_stdout {
-        convert::convert(&input, &mut io::BufWriter::with_capacity(256 << 10, io::stdout().lock()), &cfg.opts, MAX_SHOWN_WARNINGS, &mut on_warning)?
+        convert::convert(&mut input, &mut io::stdout(), &cfg.opts, MAX_SHOWN_WARNINGS, &mut log)?
     } else {
         // Write a temporary file and rename it, so a failed conversion leaves no half-written file.
         let out = Path::new(output_path);
@@ -233,10 +232,10 @@ fn try_convert(cfg: &Config) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| format!("couldn't create {}: {}", dir.display(), os_error(&e)))?;
         let tmp = TempFile(dir.join(format!(".ibconverter-{}.tmp", std::process::id())));
         let cant_write = |e: io::Error| format!("couldn't write {output_path}: {}", os_error(&e));
-        let file = File::create(&tmp.0).map_err(cant_write)?;
-        let mut w = io::BufWriter::with_capacity(256 << 10, file);
-        let report = convert::convert(&input, &mut w, &cfg.opts, MAX_SHOWN_WARNINGS, &mut on_warning)?;
-        drop(w);
+        let mut file = File::create(&tmp.0).map_err(cant_write)?;
+        let report = convert::convert(&mut input, &mut file, &cfg.opts, MAX_SHOWN_WARNINGS, &mut log)?;
+        // Close both first, so --force can replace the input on Windows.
+        drop((file, input));
         fs::rename(&tmp.0, out).map_err(cant_write)?;
         std::mem::forget(tmp);
         report

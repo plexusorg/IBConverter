@@ -1,9 +1,6 @@
 // The GUI build doesn't open a console window when double-clicked on Windows.
 #![cfg_attr(all(windows, feature = "gui"), windows_subsystem = "windows")]
 
-#[global_allocator]
-static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
-
 mod cli;
 mod convert;
 #[cfg(feature = "gui")]

@@ -95,7 +95,10 @@ pub fn run(version: &str) -> Result<(), String> {
     event_loop.run(move |event, _, flow| {
         *flow = ControlFlow::Wait;
         match event {
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => *flow = ControlFlow::Exit,
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                app.svc.lock().unwrap().clear(); // deletes any temporary files
+                *flow = ControlFlow::Exit;
+            }
             Event::UserEvent(Task::Show) => window.set_visible(true),
             Event::UserEvent(Task::Script(js)) => {
                 let _ = webview.evaluate_script(&js);
@@ -156,11 +159,11 @@ impl App {
                 }
             }
             "SaveFile" => {
-                let output = self.svc.lock().unwrap().output().to_vec();
-                if output.is_empty() {
+                if !self.svc.lock().unwrap().has_output() {
                     return self.reply(id, Ok(json!("")));
                 }
-                let res = self.save_dialog(window, "indefbans.yml", "YAML files", &["yml", "yaml"], |p| std::fs::write(p, &output).map_err(|e| e.to_string()));
+                let svc = self.svc.clone();
+                let res = self.save_dialog(window, "indefbans.yml", "YAML files", &["yml", "yaml"], |p| svc.lock().unwrap().save_output(p).map_err(|e| e.to_string()));
                 self.reply(id, res);
             }
             "SaveWarningsLog" => {
@@ -182,13 +185,14 @@ impl App {
                 Ok(Value::Null)
             }),
             "CopyOutput" => {
-                let text = String::from_utf8_lossy(self.svc.lock().unwrap().output()).into_owned();
+                let output = self.svc.lock().unwrap().output().map_err(|e| e.to_string());
                 if self.clipboard.is_none() {
                     self.clipboard = arboard::Clipboard::new().ok();
                 }
-                let res = match &mut self.clipboard {
-                    Some(c) => c.set_text(text).map(|_| Value::Null).map_err(|e| e.to_string()),
-                    None => Err("the clipboard isn't available".into()),
+                let res = match (&mut self.clipboard, output) {
+                    (_, Err(e)) => Err(e),
+                    (Some(c), Ok(b)) => c.set_text(String::from_utf8_lossy(&b)).map(|_| Value::Null).map_err(|e| e.to_string()),
+                    (None, _) => Err("the clipboard isn't available".into()),
                 };
                 self.reply(id, res);
             }

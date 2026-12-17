@@ -6,18 +6,30 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 /// The longest label Plex accepts (PunishmentManager.IndefiniteBan.MAX_LABEL_LENGTH).
 pub const MAX_LABEL_LEN: usize = 122;
 
+/// Trims white space, quickly when there's none at either end.
+pub fn trim(s: &str) -> &str {
+    match s.as_bytes() {
+        [first, .., last] if first.is_ascii_graphic() && last.is_ascii_graphic() => s,
+        [only] if only.is_ascii_graphic() => s,
+        _ => s.trim(),
+    }
+}
+
 /// Returns raw as a lowercase UUID with dashes. It accepts UUIDs with or without dashes.
 pub fn normalize_uuid(raw: &str) -> Option<Cow<'_, str>> {
-    let s = raw.trim();
+    let s = trim(raw);
     let b = s.as_bytes();
-    let dashes = [8, 13, 18, 23];
+    let hex = |c: &u8| c.is_ascii_hexdigit();
     match b.len() {
-        36 if dashes.iter().all(|&i| b[i] == b'-')
-            && b.iter().enumerate().all(|(i, c)| dashes.contains(&i) || c.is_ascii_hexdigit()) =>
-        {
+        36 => {
+            for (i, c) in b.iter().enumerate() {
+                if !(if matches!(i, 8 | 13 | 18 | 23) { *c == b'-' } else { hex(c) }) {
+                    return None;
+                }
+            }
             Some(if b.iter().any(u8::is_ascii_uppercase) { Cow::Owned(s.to_ascii_lowercase()) } else { Cow::Borrowed(s) })
         }
-        32 if b.iter().all(u8::is_ascii_hexdigit) => {
+        32 if b.iter().all(hex) => {
             let l = s.to_ascii_lowercase();
             Some(Cow::Owned(format!("{}-{}-{}-{}-{}", &l[..8], &l[8..12], &l[12..16], &l[16..20], &l[20..])))
         }
@@ -42,7 +54,7 @@ fn could_be_ip(s: &str) -> bool {
 /// wildcards like "192.0.*" become "192.0.*.*", and the leading slash of Java's
 /// InetAddress.toString ("/192.0.2.1") is removed.
 pub fn normalize_ip(raw: &str) -> Option<(Cow<'_, str>, bool)> {
-    let mut s = raw.trim();
+    let mut s = trim(raw);
     let mut changed = false;
     if let Some(rest) = s.strip_prefix('/') {
         if rest.is_empty() || rest.contains('/') {
@@ -50,29 +62,35 @@ pub fn normalize_ip(raw: &str) -> Option<(Cow<'_, str>, bool)> {
         }
         (s, changed) = (rest, true);
     }
-    let (star, slash, colon) = (s.contains('*'), s.contains('/'), s.contains(':'));
+    // Most are plain IPv4 addresses, so check for that first.
+    if is_canonical_ipv4(s) {
+        return Some((Cow::Borrowed(s), changed));
+    }
+    let (mut star, mut slash, mut colon) = (false, false, false);
+    for c in s.bytes() {
+        star |= c == b'*';
+        slash |= c == b'/';
+        colon |= c == b':';
+    }
     if star {
         if slash || colon {
             return None;
         }
-        let parts: Vec<&str> = s.split('.').collect();
-        if parts.len() < 2 || parts.len() > 4 || !parts.iter().all(|p| *p == "*" || is_octet(p)) {
+        let parts = s.split('.').count();
+        if !(2..=4).contains(&parts) || !s.split('.').all(|p| p == "*" || is_octet(p)) {
             return None;
         }
-        if parts.len() == 4 {
+        if parts == 4 {
             return Some((Cow::Borrowed(s), changed));
         }
         // TFM's fuzzyIpMatch allowed "192.0.*" and "192.*", but Plex needs all four parts.
-        if parts[parts.len() - 1] != "*" {
+        if !s.ends_with(".*") {
             return None;
         }
-        return Some((Cow::Owned(format!("{s}{}", if parts.len() == 2 { ".*.*" } else { ".*" })), true));
+        return Some((Cow::Owned(format!("{s}{}", if parts == 2 { ".*.*" } else { ".*" })), true));
     }
     if !slash {
-        if !colon {
-            return is_canonical_ipv4(s).then_some((Cow::Borrowed(s), changed));
-        }
-        return Some((Cow::Owned(parse_addr(s)?.to_string()), changed));
+        return colon.then(|| Some((Cow::Owned(parse_addr(s)?.to_string()), changed))).flatten();
     }
     let (host, bits) = s.split_once('/')?;
     if bits.contains('/') {
@@ -101,16 +119,36 @@ fn parse_addr(s: &str) -> Option<IpAddr> {
 
 /// Whether s is a dotted-quad IPv4 address with no leading zeros.
 fn is_canonical_ipv4(s: &str) -> bool {
-    let mut n = 0;
-    s.split('.').all(|p| {
-        n += 1;
-        is_octet(p)
-    }) && n == 4
+    let b = s.as_bytes();
+    if !(7..=15).contains(&b.len()) {
+        return false;
+    }
+    let (mut start, mut n) = (0, 0);
+    for i in 0..=b.len() {
+        if i == b.len() || b[i] == b'.' {
+            n += 1;
+            if n > 4 || !is_octet_bytes(&b[start..i]) {
+                return false;
+            }
+            start = i + 1;
+        }
+    }
+    n == 4
 }
 
+/// Whether p is a number from 0 to 255 with no leading zeros.
 fn is_octet(p: &str) -> bool {
-    let b = p.as_bytes();
-    !b.is_empty() && b.len() <= 3 && b.iter().all(u8::is_ascii_digit) && (b.len() == 1 || b[0] != b'0') && p.parse::<u16>().is_ok_and(|v| v <= 255)
+    is_octet_bytes(p.as_bytes())
+}
+
+fn is_octet_bytes(p: &[u8]) -> bool {
+    let d = |c: &u8| c.is_ascii_digit();
+    match p {
+        [a] => d(a),
+        [a, b] => d(a) && d(b) && *a != b'0',
+        [a, b, c] => d(a) && d(b) && d(c) && *a != b'0' && (a - b'0') as u16 * 100 + ((b - b'0') * 10 + (c - b'0')) as u16 <= 255,
+        _ => false,
+    }
 }
 
 /// Parses a prefix length up to max, returning it and whether it was written canonically.
@@ -125,7 +163,7 @@ fn prefix_bits(s: &str, max: u32) -> Option<(u32, bool)> {
 }
 
 /// An expiry date: when it is, in seconds since 1970, and its date as written.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Expiry {
     pub unix: i64,
     pub date: (i32, u32, u32),
@@ -134,6 +172,10 @@ pub struct Expiry {
 impl Expiry {
     pub fn date(&self) -> String {
         let (y, m, d) = self.date;
+        if (0..=9999).contains(&y) {
+            let digits = [y / 1000, y / 100 % 10, y / 10 % 10, y % 10, -1, m as i32 / 10, m as i32 % 10, -1, d as i32 / 10, d as i32 % 10];
+            return digits.iter().map(|&n| if n < 0 { '-' } else { char::from(b'0' + n as u8) }).collect();
+        }
         format!("{y:04}-{m:02}-{d:02}")
     }
 }

@@ -1,24 +1,21 @@
-use super::parse::{fast_yaml, full_yaml};
+use super::parse::{fast_yaml, full_yaml, Reader};
 use super::{convert, Options, Warning};
 
 fn run(input: &str, opts: Options) -> (String, Vec<Warning>) {
     let mut out = Vec::new();
     let mut warnings = Vec::new();
-    convert(input.as_bytes(), &mut out, &Options { no_header: true, ..opts }, usize::MAX, &mut |w| {
-        warnings.push(w.clone());
-        Ok(())
-    })
-    .unwrap();
+    convert(&mut std::io::Cursor::new(input), &mut out, &Options { no_header: true, ..opts }, usize::MAX, &mut warnings).unwrap();
     (String::from_utf8(out).unwrap(), warnings)
 }
 
-/// Wherever the fast YAML reader reads something, it has to read it the same way a full YAML
-/// parser does.
+/// Wherever the fast YAML reader reads something, it has to read the same bans from it as the
+/// full YAML parser.
 #[test]
 fn fast_yaml_matches_full_parser() {
     const PIECES: &[&str] = &[
         "key", "Key With Spaces", "\"quoted\"", "'single'", "'it''s'", "\"esc\\taped\\u00e9\"", "\"\"", "1.2.3.4", "~", "null",
         "NULL", "true", "007", "a:b", "a#b", "-x", "[]", "[ ]", "{}", "&anchor x", "*alias", "!tag x", "|", ">", "x # comment",
+        "username", "Name", "users", "uuid", "UUIDS", "ips", "ip", "reason", "message", "expiry", "2020-01-01", "1.2.3.4/8",
         "\"q\" # c", "'q'#c", "a: b", "- x", ":x", "?x", "\"unterminated", "'unterminated", "é", "\t", "\"\\x41\"", "\"\\N\"",
     ];
     let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -29,7 +26,7 @@ fn fast_yaml_matches_full_parser() {
         (seed % n as u64) as usize
     };
     let (mut fast, mut total) = (0, 0);
-    for _ in 0..20_000 {
+    for _ in 0..200_000 {
         let mut doc = String::new();
         for _ in 0..rand(8) {
             let indent = ["", "", "  ", "  ", "    ", " ", "\t"][rand(7)];
@@ -45,9 +42,12 @@ fn fast_yaml_matches_full_parser() {
             doc += ["\n", "\n", "\r\n", "\r"][rand(4)];
         }
         total += 1;
-        if let Some(node) = fast_yaml(&doc, 1) {
+        let mut r = Reader::new(false, 0);
+        if fast_yaml(&doc, 1, &mut r).is_some() {
             fast += 1;
-            assert_eq!(Ok(node), full_yaml(&doc, 1), "read differently:\n{doc}");
+            let mut full = Reader::new(false, 0);
+            full.root(full_yaml(&doc, 1).unwrap_or_else(|e| panic!("{e}:\n{doc}"))).unwrap();
+            assert_eq!((r.out, r.pool, r.det), (full.out, full.pool, full.det), "read differently:\n{doc}");
         }
     }
     assert!(fast > total / 10, "the fast reader only read {fast} of {total}");

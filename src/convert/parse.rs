@@ -7,10 +7,10 @@
 
 use std::borrow::Cow;
 
-use saphyr_parser::{Event, Parser, ScalarStyle, Span, StrInput};
+use saphyr_parser::{Event, Parser, ScalarStyle, StrInput};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
-use super::normalize::{is_ip, parse_expiry, Expiry};
+use super::normalize::{is_ip, parse_expiry, trim, Expiry};
 use super::Warning;
 
 /// A parsed YAML or JSON value. Scalars keep their text as written.
@@ -26,16 +26,41 @@ pub enum Node<'a> {
 // ---------------------------------------------------------------------------------------------
 // Fast YAML reader
 
-/// Reads a block mapping of the kind ban files use. It returns None, rather than guessing, for
-/// anything outside the simple subset it knows, such as anchors, tags, flow collections, block
-/// scalars, and scalars that span lines.
-pub fn fast_yaml(text: &str, first_line: usize) -> Option<Node<'_>> {
-    let mut r = Lines { text, pos: 0, line: first_line, peeked: None, cr: memchr::memchr(b'\r', text.as_bytes()).is_some() };
-    let root = match r.map(0)? {
-        Node::Map(pairs) if pairs.is_empty() => Node::Null,
-        root => root,
-    };
-    r.peek()?.is_none().then_some(root)
+/// Reads block-style YAML of the shape ban files have, straight into r: a mapping of bans, each
+/// a scalar, a list of scalars, or a mapping of fields whose values are scalars or lists of
+/// scalars. It returns None, rather than guessing, for anything else, such as anchors, tags, flow
+/// collections, block scalars, scalars that span lines, and deeper nesting.
+pub fn fast_yaml<'a>(text: &'a str, first_line: usize, r: &mut Reader<'a>) -> Option<()> {
+    let mut ls = Lines { text, pos: 0, line: first_line, peeked: None, cr: memchr::memchr(b'\r', text.as_bytes()).is_some() };
+    while let Some(l) = ls.peek()? {
+        if l.indent != 0 || is_seq_item(l.content) {
+            return None;
+        }
+        let (k, rest) = key(l.content)?;
+        ls.advance(l);
+        let value = ls.value(rest, 0, r)?;
+        let Some(k) = r.entry_key(k, l.number) else { continue };
+        match value {
+            Some(v) => r.list_entry(k, v),
+            None => {
+                // A mapping of fields.
+                let indent = ls.peek()??.indent;
+                r.det.map_entry = true;
+                r.object_start(k);
+                while let Some(f) = ls.peek()?.filter(|f| f.indent >= indent) {
+                    if f.indent > indent || is_seq_item(f.content) {
+                        return None;
+                    }
+                    let (name, rest) = key(f.content)?;
+                    ls.advance(f);
+                    let v = ls.value(rest, indent, r)??;
+                    r.field(&name, v);
+                }
+                r.object_end();
+            }
+        }
+    }
+    Some(())
 }
 
 #[derive(Clone, Copy)]
@@ -97,48 +122,50 @@ impl<'a> Lines<'a> {
         (self.pos, self.line, self.peeked) = (l.next_pos, l.next_line, None);
     }
 
-    fn map(&mut self, indent: usize) -> Option<Node<'a>> {
-        let mut pairs = Vec::with_capacity(if indent == 0 { self.text.len() / 64 } else { 6 });
-        while let Some(l) = self.peek()? {
-            if l.indent < indent {
-                break;
-            }
-            if l.indent > indent || is_seq_item(l.content) {
-                return None;
-            }
-            let (key, rest) = key(l.content)?;
-            self.advance(l);
-            pairs.push((key, l.number, self.value(rest, indent, true)?));
+    /// Reads the value after "key:" at indent: Some(value), with a list's items in r.items, or
+    /// None when a mapping follows on the next lines.
+    fn value(&mut self, rest: &'a str, indent: usize, r: &mut Reader<'a>) -> Option<Option<Val<'a>>> {
+        if let Some(node) = scalar(rest)? {
+            // More lines would continue the scalar.
+            return self.ends(indent, true)?.then(|| Some(r.val(node)));
         }
-        Some(Node::Map(pairs))
+        match self.peek()? {
+            Some(n) if is_seq_item(n.content) && n.indent >= indent => {
+                self.seq(n.indent, n.indent == indent, r)?;
+                Some(Some(Val::Seq))
+            }
+            Some(n) if n.indent > indent => Some(None),
+            _ => Some(Some(Val::Null)),
+        }
     }
 
-    fn seq(&mut self, indent: usize, in_map: bool) -> Option<Node<'a>> {
-        let mut items = Vec::new();
+    /// Reads a list of scalars at indent into r.items. compact is set for a list at the same
+    /// indent as its key, which ends at the next key.
+    fn seq(&mut self, indent: usize, compact: bool, r: &mut Reader<'a>) -> Option<()> {
         while let Some(l) = self.peek()? {
-            if l.indent < indent || (in_map && !is_seq_item(l.content)) {
+            if l.indent < indent || (compact && !is_seq_item(l.content)) {
                 break;
             }
             if l.indent > indent || !is_seq_item(l.content) {
                 return None;
             }
             self.advance(l);
-            items.push(self.value(&l.content[1..], indent, false)?);
+            let item = scalar(&l.content[1..])?.unwrap_or(Node::Null);
+            if !self.ends(indent, false)? {
+                return None;
+            }
+            r.items.push(match item {
+                Node::Str(s) => Some(s),
+                _ => None,
+            });
         }
-        Some(Node::Seq(items))
+        Some(())
     }
 
-    /// Reads the value after "key:" or "-", on the same line or the lines below.
-    fn value(&mut self, rest: &'a str, indent: usize, in_map: bool) -> Option<Node<'a>> {
-        let next = |r: &mut Self| r.peek().map(|l| l.filter(|l| l.indent > indent || (in_map && l.indent == indent && is_seq_item(l.content))));
-        if let Some(v) = scalar(rest)? {
-            return next(self)?.is_none().then_some(v); // more lines would continue the scalar
-        }
-        match next(self)? {
-            Some(l) if is_seq_item(l.content) => self.seq(l.indent, l.indent == indent),
-            Some(l) => self.map(l.indent),
-            None => Some(Node::Null),
-        }
+    /// Whether the value at indent ends here, rather than going on in deeper lines (or in a list
+    /// at the same indent, for a key's value).
+    fn ends(&mut self, indent: usize, key: bool) -> Option<bool> {
+        Some(self.peek()?.is_none_or(|n| n.indent < indent || (n.indent == indent && !(key && is_seq_item(n.content)))))
     }
 }
 
@@ -286,7 +313,7 @@ pub fn full_yaml(text: &str, first_line: usize) -> Result<Node<'_>, String> {
     }
 }
 
-fn next<'a>(p: &mut Parser<'a, StrInput<'a>>) -> Result<(Event<'a>, Span), String> {
+fn next<'a>(p: &mut Parser<'a, StrInput<'a>>) -> Result<(Event<'a>, saphyr_parser::Span), String> {
     match p.next_event() {
         Some(Ok(ev)) => Ok(ev),
         Some(Err(e)) => Err(format!("line {}, column {}: {}", e.marker().line(), e.marker().col() + 1, e.info())),
@@ -335,93 +362,9 @@ fn build<'a>(p: &mut Parser<'a, StrInput<'a>>, ev: Event<'a>, line_offset: usize
 // ---------------------------------------------------------------------------------------------
 // JSON
 
-/// A top-level item of a JSON object or array: its key (with the key's byte offset) and its value.
-pub struct JsonItem<'a> {
-    pub key: Option<(Cow<'a, str>, usize)>,
-    pub value: &'a str,
-}
-
-/// Cuts a JSON object or array into its items without reading them, so they can be read in
-/// parallel. It returns None if text isn't a JSON object or array.
-pub fn json_items(text: &str) -> Option<(bool, Vec<JsonItem<'_>>)> {
-    let b = text.as_bytes();
-    let ws = |mut i: usize| {
-        while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
-            i += 1;
-        }
-        i
-    };
-    // The end of the string that starts at i.
-    let string_end = |mut i: usize| -> Option<usize> {
-        loop {
-            i += 1 + memchr::memchr2(b'"', b'\\', b.get(i + 1..)?)?;
-            if b[i] == b'"' {
-                return Some(i + 1);
-            }
-            i += 1;
-        }
-    };
-    let mut i = ws(0);
-    let close = match b.get(i)? {
-        b'{' => b'}',
-        b'[' => b']',
-        _ => return None,
-    };
-    let mut items = Vec::new();
-    i = ws(i + 1);
-    if b.get(i) == Some(&close) {
-        return (ws(i + 1) == b.len()).then_some((close == b']', items));
-    }
-    loop {
-        let mut key = None;
-        if close == b'}' {
-            if b.get(i) != Some(&b'"') {
-                return None;
-            }
-            let end = string_end(i)?;
-            let k: JsonStr = serde_json::from_str(&text[i..end]).ok()?;
-            key = Some((k.0, i));
-            i = ws(end);
-            if b.get(i) != Some(&b':') {
-                return None;
-            }
-            i = ws(i + 1);
-        }
-        let start = i;
-        let mut depth = 0usize;
-        while i < b.len() {
-            match b[i] {
-                b'"' => {
-                    i = string_end(i)?;
-                    if depth == 0 {
-                        break;
-                    }
-                    continue;
-                }
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' if depth > 0 => {
-                    depth -= 1;
-                    if depth == 0 {
-                        i += 1;
-                        break;
-                    }
-                }
-                b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r' if depth == 0 => break,
-                _ => {}
-            }
-            i += 1;
-        }
-        if depth > 0 || i == start {
-            return None;
-        }
-        items.push(JsonItem { key, value: &text[start..i] });
-        i = ws(i);
-        match b.get(i)? {
-            b',' => i = ws(i + 1),
-            &c if c == close => return (ws(i + 1) == b.len()).then_some((close == b']', items)),
-            _ => return None,
-        }
-    }
+/// Reads a JSON string, borrowing it from text when it has no escapes.
+pub fn json_key(text: &str) -> Option<Cow<'_, str>> {
+    serde_json::from_str::<JsonStr>(text).ok().map(|k| k.0)
 }
 
 /// A JSON string that borrows from the input when it has no escapes.
@@ -490,13 +433,17 @@ impl<'de: 'a, 'a> Deserialize<'de> for Node<'a> {
 // ---------------------------------------------------------------------------------------------
 // From nodes to bans
 
-/// A ban as read from the file, before it's checked and cleaned up for Plex.
-#[derive(Default)]
+/// Where a list of names, UUIDs, or IPs is in a pool: its start and length.
+pub type Span = (u32, u32);
+
+/// A ban as read from the file, before it's checked and cleaned up for Plex. Its lists are in
+/// the pool of the Reader that read it.
+#[derive(Default, Debug, PartialEq)]
 pub struct Ban<'a> {
     pub key: Cow<'a, str>,
-    pub users: Vec<Cow<'a, str>>,
-    pub uuids: Vec<Cow<'a, str>>,
-    pub ips: Vec<Cow<'a, str>>,
+    pub users: Span,
+    pub uuids: Span,
+    pub ips: Span,
     pub reason: Cow<'a, str>,
     pub message: Cow<'a, str>,
     pub expiry: Option<Expiry>,
@@ -506,13 +453,14 @@ pub struct Ban<'a> {
     pub null_username: bool,
 }
 
+#[derive(Debug, PartialEq)]
 pub enum Raw<'a> {
     Ban(Ban<'a>),
     Skipped(Warning),
 }
 
 /// What the file looks like so far, to tell which format it is.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Detector {
     pub json: bool,
     pub list_entry: bool,
@@ -533,15 +481,38 @@ impl Detector {
     }
 }
 
-/// Turns parsed nodes into bans, noting what it sees in det.
+/// A value as bans use it. A list's items are in Reader::items: the text of each scalar, or
+/// None for anything else.
+pub enum Val<'a> {
+    Null,
+    Str(Cow<'a, str>),
+    Seq,
+    Other,
+}
+
+/// Turns what a parser reads into bans, noting what it sees in det. The fast YAML reader calls it
+/// as it goes, and the others through the nodes they build.
+#[derive(Default)]
 pub struct Reader<'a> {
     pub det: Detector,
     pub out: Vec<Raw<'a>>,
+    /// The bans' lists of names, UUIDs, and IPs.
+    pub pool: Vec<Cow<'a, str>>,
+    /// The items of the list being read.
+    pub items: Vec<Option<Cow<'a, str>>>,
+    /// The lists of the ban being read: names, UUIDs, and IPs.
+    lists: [Vec<Cow<'a, str>>; 3],
+    ban: Ban<'a>,
+    saw_users: bool,
 }
+
+const USERS: usize = 0;
+const UUIDS: usize = 1;
+const IPS: usize = 2;
 
 impl<'a> Reader<'a> {
     pub fn new(json: bool, size_hint: usize) -> Self {
-        Reader { det: Detector { json, ..Detector::default() }, out: Vec::with_capacity(size_hint) }
+        Reader { det: Detector { json, ..Detector::default() }, out: Vec::with_capacity(size_hint), ..Reader::default() }
     }
 
     /// Reads the bans in a whole document.
@@ -563,154 +534,192 @@ impl<'a> Reader<'a> {
     /// Reads one item of a top-level list.
     pub fn list_item(&mut self, index: usize, item: Node<'a>) {
         match item {
-            Node::Map(fields) => {
-                let ban = self.object(Cow::Borrowed(""), fields);
-                self.out.push(Raw::Ban(ban));
-            }
+            Node::Map(fields) => self.object(Cow::Borrowed(""), fields),
             _ => self.out.push(Raw::Skipped(Warning::new(format!("#{index}"), "skipped an item in the list that isn't a ban"))),
         }
     }
 
     /// Reads one entry of a top-level mapping.
     pub fn entry(&mut self, key: Cow<'a, str>, line: usize, value: Node<'a>) {
+        let Some(key) = self.entry_key(key, line) else { return };
+        match value {
+            Node::Map(fields) => {
+                self.det.map_entry = true;
+                self.object(key, fields);
+            }
+            v => {
+                let v = self.val(v);
+                self.list_entry(key, v);
+            }
+        }
+    }
+
+    fn object(&mut self, key: Cow<'a, str>, fields: Vec<(Cow<'a, str>, usize, Node<'a>)>) {
+        self.object_start(key);
+        for (name, _, v) in fields {
+            let v = self.val(v);
+            self.field(&name, v);
+        }
+        self.object_end();
+    }
+
+    /// Turns a node into a value, putting a list's items in self.items.
+    pub fn val(&mut self, n: Node<'a>) -> Val<'a> {
+        match n {
+            Node::Null => Val::Null,
+            Node::Str(s) => Val::Str(s),
+            Node::Seq(items) => {
+                self.items.extend(items.into_iter().map(|i| match i {
+                    Node::Str(s) => Some(s),
+                    _ => None,
+                }));
+                Val::Seq
+            }
+            Node::Map(_) | Node::Other => Val::Other,
+        }
+    }
+
+    /// The trimmed key of a top-level entry, or None if it's empty, which skips the entry.
+    pub fn entry_key(&mut self, key: Cow<'a, str>, line: usize) -> Option<Cow<'a, str>> {
         let key = trim_cow(key);
         if key.is_empty() {
             self.out.push(Raw::Skipped(Warning::new(format!("line {line}"), "skipped entry with empty key")));
-            return;
+            self.items.clear();
+            return None;
         }
-        let ban = match value {
-            Node::Map(fields) => {
-                self.det.map_entry = true;
-                self.det.json_object |= self.det.json;
-                self.object(key, fields)
-            }
-            Node::Seq(_) | Node::Null | Node::Str(_) => {
-                self.det.list_entry = true;
-                let mut ban = Ban { key: key.clone(), ..Ban::default() };
-                if is_ip(&key) {
-                    ban.ips.push(key);
-                } else {
-                    ban.users.push(key);
-                }
-                string_list(&mut ban.ips, value);
-                ban
-            }
-            Node::Other => {
-                self.out.push(Raw::Skipped(Warning::new(key.into_owned(), "skipped entry with unsupported YAML structure")));
-                return;
-            }
-        };
-        self.out.push(Raw::Ban(ban));
+        Some(key)
     }
 
-    fn object(&mut self, key: Cow<'a, str>, fields: Vec<(Cow<'a, str>, usize, Node<'a>)>) -> Ban<'a> {
-        let mut ban = Ban { key, ..Ban::default() };
-        let (mut saw_users, mut null_username) = (false, false);
-        for (name, _, v) in fields {
-            let mut buf = [0u8; 9];
-            let name = name.trim();
-            let lower = if name.len() <= 9 && name.is_ascii() {
-                buf[..name.len()].copy_from_slice(name.as_bytes());
-                buf[..name.len()].make_ascii_lowercase();
-                std::str::from_utf8(&buf[..name.len()]).unwrap_or("")
-            } else {
-                "" // no field name is that long
-            };
-            match lower {
-                "username" | "user" | "name" => match v {
-                    Node::Null => null_username = true,
-                    Node::Str(u) => {
-                        let u = trim_cow(u);
-                        if !u.is_empty() {
-                            ban.users.push(u);
-                            saw_users = true;
-                        }
-                    }
-                    _ => {}
-                },
-                "users" | "usernames" => {
-                    self.det.plex_fields = true;
-                    saw_users = true;
-                    string_list(&mut ban.users, v);
+    /// Reads an entry whose value isn't a mapping, like "name: [ips]" in permbans.yml.
+    pub fn list_entry(&mut self, key: Cow<'a, str>, v: Val<'a>) {
+        if let Val::Other = v {
+            self.out.push(Raw::Skipped(Warning::new(key.into_owned(), "skipped entry with unsupported YAML structure")));
+            return;
+        }
+        self.det.list_entry = true;
+        self.ban.key = key.clone();
+        self.lists[if is_ip(&key) { IPS } else { USERS }].push(key);
+        self.add(IPS, v);
+        self.saw_users = true;
+        self.finish();
+    }
+
+    /// Starts reading a ban that's a mapping of fields.
+    pub fn object_start(&mut self, key: Cow<'a, str>) {
+        self.det.json_object |= self.det.json;
+        self.ban.key = key;
+        self.saw_users = false;
+    }
+
+    /// Reads a field of the ban being read.
+    pub fn field(&mut self, name: &str, v: Val<'a>) {
+        let mut buf = [0u8; 9];
+        let name = trim(name);
+        let lower = if name.len() <= 9 && name.is_ascii() {
+            buf[..name.len()].copy_from_slice(name.as_bytes());
+            buf[..name.len()].make_ascii_lowercase();
+            std::str::from_utf8(&buf[..name.len()]).unwrap_or("")
+        } else {
+            "" // no field name is that long
+        };
+        match (lower, v) {
+            ("username" | "user" | "name", Val::Null) => self.ban.null_username = true,
+            ("username" | "user" | "name", Val::Str(u)) => {
+                let u = trim_cow(u);
+                if !u.is_empty() {
+                    self.lists[USERS].push(u);
+                    self.saw_users = true;
                 }
-                "uuid" => match v {
-                    Node::Str(u) => {
-                        let u = trim_cow(u);
-                        if !u.is_empty() {
-                            ban.uuids.push(u);
-                        }
-                    }
-                    v @ Node::Seq(_) => string_list(&mut ban.uuids, v),
-                    _ => {}
-                },
-                "uuids" => {
-                    self.det.plex_fields = true;
-                    string_list(&mut ban.uuids, v);
+            }
+            ("users" | "usernames", v) => {
+                self.det.plex_fields = true;
+                self.saw_users = true;
+                self.add(USERS, v);
+            }
+            ("uuid", Val::Str(u)) => {
+                let u = trim_cow(u);
+                if !u.is_empty() {
+                    self.lists[UUIDS].push(u);
                 }
-                "ips" | "ip" => string_list(&mut ban.ips, v),
-                "reason" => {
-                    if let Node::Str(r) = v {
-                        ban.reason = trim_cow(r);
-                    }
+            }
+            ("uuid", v @ Val::Seq) => self.add(UUIDS, v),
+            ("uuids", v) => {
+                self.det.plex_fields = true;
+                self.add(UUIDS, v);
+            }
+            ("ips" | "ip", v) => self.add(IPS, v),
+            ("reason", Val::Str(r)) => self.ban.reason = trim_cow(r),
+            ("message", v) => {
+                self.det.plex_fields = true;
+                if let Val::Str(m) = v {
+                    self.ban.message = m;
                 }
-                "message" => {
-                    self.det.plex_fields = true;
-                    if let Node::Str(m) = v {
-                        ban.message = m;
-                    }
-                }
-                "expiry" | "expires" => {
-                    self.det.expiry = true;
-                    if let Node::Str(d) = v {
-                        let d = d.trim();
-                        if !d.is_empty() {
-                            match parse_expiry(d) {
-                                Some(e) => ban.expiry = Some(e),
-                                None => ban.warnings.push(Warning::new(
-                                    ban.key.to_string(),
-                                    format!("couldn't read expiry date {} (expected yyyy-MM-dd), so it's now permanent", super::normalize::quote(d)),
-                                )),
+            }
+            ("expiry" | "expires", v) => {
+                self.det.expiry = true;
+                if let Val::Str(d) = v {
+                    let d = trim(&d);
+                    if !d.is_empty() {
+                        match parse_expiry(d) {
+                            Some(e) => self.ban.expiry = Some(e),
+                            None => {
+                                let msg = format!("couldn't read expiry date {} (expected yyyy-MM-dd), so it's now permanent", super::normalize::quote(d));
+                                self.ban.warnings.push(Warning::new(self.ban.key.to_string(), msg));
                             }
                         }
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
-        if !saw_users {
-            ban.users.clear();
-            if !ban.key.is_empty() {
-                ban.key_may_name = true;
-                ban.null_username = null_username;
-            }
-        }
-        ban
+        self.items.clear();
     }
-}
 
-/// Adds the text of a scalar, or of each scalar in a list, leaving out blanks and "[]".
-fn string_list<'a>(dst: &mut Vec<Cow<'a, str>>, node: Node<'a>) {
-    let mut add = |v: Cow<'a, str>| {
-        let v = trim_cow(v);
-        if !v.is_empty() && v != "[]" {
-            dst.push(v);
-        }
-    };
-    match node {
-        Node::Str(v) => add(v),
-        Node::Seq(items) => items.into_iter().for_each(|i| {
-            if let Node::Str(v) = i {
-                add(v)
+    /// Finishes the ban that's a mapping of fields.
+    pub fn object_end(&mut self) {
+        if !self.saw_users {
+            self.lists[USERS].clear();
+            if !self.ban.key.is_empty() {
+                self.ban.key_may_name = true;
             }
-        }),
-        _ => {}
+        }
+        if !self.ban.key_may_name {
+            self.ban.null_username = false;
+        }
+        self.finish();
+    }
+
+    /// Moves the ban's lists into the pool, and the ban into out.
+    fn finish(&mut self) {
+        let mut ban = std::mem::take(&mut self.ban);
+        for (i, span) in [&mut ban.users, &mut ban.uuids, &mut ban.ips].into_iter().enumerate() {
+            *span = (self.pool.len() as u32, self.lists[i].len() as u32);
+            self.pool.append(&mut self.lists[i]);
+        }
+        self.out.push(Raw::Ban(ban));
+    }
+
+    /// Adds the text of a scalar, or of each scalar in a list, leaving out blanks and "[]".
+    fn add(&mut self, list: usize, v: Val<'a>) {
+        let dst = &mut self.lists[list];
+        let mut add = |v: Cow<'a, str>| {
+            let v = trim_cow(v);
+            if !v.is_empty() && v != "[]" {
+                dst.push(v);
+            }
+        };
+        match v {
+            Val::Str(s) => add(s),
+            Val::Seq => self.items.drain(..).flatten().for_each(add),
+            _ => {}
+        }
     }
 }
 
 pub fn trim_cow(s: Cow<'_, str>) -> Cow<'_, str> {
     match s {
-        Cow::Borrowed(b) => Cow::Borrowed(b.trim()),
-        Cow::Owned(o) if o.trim().len() == o.len() => Cow::Owned(o),
-        Cow::Owned(o) => Cow::Owned(o.trim().to_owned()),
+        Cow::Borrowed(b) => Cow::Borrowed(trim(b)),
+        Cow::Owned(o) if trim(&o).len() == o.len() => Cow::Owned(o),
+        Cow::Owned(o) => Cow::Owned(trim(&o).to_owned()),
     }
 }
