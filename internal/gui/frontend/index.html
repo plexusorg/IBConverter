@@ -20,17 +20,29 @@
     <section class="pane">
       <div class="pane-header">
         <h2>TotalFreedomMod ban file</h2>
-        <span id="format"></span>
+        <span id="format" class="meta"></span>
       </div>
       <textarea id="input" spellcheck="false" placeholder="Paste a ban file here."></textarea>
-      <p class="note" id="input-note"></p>
+      <div id="input-viewer" class="viewer" hidden tabindex="0" aria-label="TotalFreedomMod ban file">
+        <div class="viewer-spacer"></div>
+        <div class="viewer-content">
+          <div class="viewer-gutter" aria-hidden="true"></div>
+          <pre class="viewer-text"></pre>
+        </div>
+      </div>
     </section>
     <section class="pane">
       <div class="pane-header">
         <h2>Plex indefbans.yml</h2>
       </div>
       <textarea id="output" spellcheck="false" readonly placeholder="The converted file shows up here."></textarea>
-      <p class="note" id="output-note"></p>
+      <div id="output-viewer" class="viewer" hidden tabindex="0" aria-label="Plex indefbans.yml">
+        <div class="viewer-spacer"></div>
+        <div class="viewer-content">
+          <div class="viewer-gutter" aria-hidden="true"></div>
+          <pre class="viewer-text"></pre>
+        </div>
+      </div>
     </section>
   </main>
 
@@ -43,8 +55,15 @@
 
   <dialog id="warnings-dialog">
     <h2>Warnings</h2>
+    <p id="warnings-log-note" class="note"></p>
     <ul id="warnings-list"></ul>
-    <form method="dialog"><button class="accent">Close</button></form>
+    <div class="dialog-actions">
+      <div class="dialog-actions-left">
+        <button type="button" id="open-warnings-log" hidden>Open Log File</button>
+        <button type="button" id="save-warnings-log">Save Log...</button>
+      </div>
+      <form method="dialog"><button class="accent">Close</button></form>
+    </div>
   </dialog>
 
   <div class="drop-hint">Drop to open</div>

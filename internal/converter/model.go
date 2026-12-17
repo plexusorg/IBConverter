@@ -1,7 +1,9 @@
 package converter
 
 import (
+	"bufio"
 	"fmt"
+	"io"
 	"strconv"
 )
 
@@ -75,21 +77,54 @@ func Plural(n int, singular, plural string) string {
 
 // Count formats n with commas between thousands, like "12,500".
 func Count(n int) string {
-	s := strconv.Itoa(n)
 	if n < 0 {
 		return "-" + Count(-n)
 	}
-	for i := len(s) - 3; i > 0; i -= 3 {
-		s = s[:i] + "," + s[i:]
+	s := strconv.Itoa(n)
+	if len(s) <= 3 {
+		return s
 	}
-	return s
+	var buf [32]byte
+	pos := len(buf)
+	for i, digits := len(s)-1, 0; i >= 0; i-- {
+		if digits == 3 {
+			pos--
+			buf[pos] = ','
+			digits = 0
+		}
+		pos--
+		buf[pos] = s[i]
+		digits++
+	}
+	return string(buf[pos:])
 }
 
 // Result is what Convert returns: the Plex YAML, plus the detected format, warnings, and counts.
 type Result struct {
 	Format   Format
-	Entries  []Entry
-	YAML     string
+	YAML     []byte
 	Warnings []Warning
 	Stats    Stats
+}
+
+// WriteWarningsLog writes a short summary and then every warning in res to w.
+func WriteWarningsLog(w io.Writer, res *Result) error {
+	bw := bufio.NewWriterSize(w, 64<<10)
+	fmt.Fprintf(bw, "IBConverter warnings log\n")
+	if res.Format != FormatUnknown {
+		fmt.Fprintf(bw, "Format: %s\n", res.Format)
+	}
+	fmt.Fprintf(bw, "Converted: %s\n", res.Stats.Summary())
+	if res.Stats.SkippedExpired > 0 {
+		fmt.Fprintf(bw, "Skipped expired: %s\n", Count(res.Stats.SkippedExpired))
+	}
+	fmt.Fprintf(bw, "Warnings: %s\n\n", Count(len(res.Warnings)))
+	for _, warn := range res.Warnings {
+		bw.WriteByte('[')
+		bw.WriteString(warn.Entry)
+		bw.WriteString("] ")
+		bw.WriteString(warn.Message)
+		bw.WriteByte('\n')
+	}
+	return bw.Flush()
 }

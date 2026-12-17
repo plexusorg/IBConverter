@@ -85,6 +85,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer, launchGUI fun
 	fs.BoolVar(&cfg.opts.IncludeExpired, "include-expired", false, "keep bans that have already expired")
 	fs.BoolVar(&cfg.opts.KeepInvalidIPs, "keep-invalid-ips", false, "keep IPs that Plex can't read instead of skipping them")
 	fs.BoolVar(&cfg.opts.NoHeader, "no-header", false, "leave out the comment block at the top of the file")
+	fs.StringVar(&cfg.warningsLog, "warnings-log", "", "save every warning to a file")
 	fs.BoolVar(&cfg.quiet, "q", false, "don't print the summary or warnings")
 	fs.BoolVar(&cfg.quiet, "quiet", false, "don't print the summary or warnings")
 	fs.BoolVar(&openGUI, "gui", false, "open the GUI")
@@ -189,12 +190,13 @@ func parseFlags(fs *flag.FlagSet, args []string) ([]string, error) {
 }
 
 type convertConfig struct {
-	inputPath  string
-	outputPath string
-	toStdout   bool
-	force      bool
-	quiet      bool
-	opts       converter.Options
+	inputPath   string
+	outputPath  string
+	warningsLog string
+	toStdout    bool
+	force       bool
+	quiet       bool
+	opts        converter.Options
 }
 
 func runConvert(cfg convertConfig, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -224,7 +226,7 @@ func runConvert(cfg convertConfig, stdin io.Reader, stdout, stderr io.Writer) in
 	}
 
 	if cfg.toStdout {
-		if _, err := io.WriteString(stdout, res.YAML); err != nil {
+		if _, err := stdout.Write(res.YAML); err != nil {
 			printError(stderr, "couldn't write the output: %v", err)
 			return 1
 		}
@@ -239,25 +241,71 @@ func runConvert(cfg convertConfig, stdin io.Reader, stdout, stderr io.Writer) in
 				return 1
 			}
 		}
-		if err := os.WriteFile(cfg.outputPath, []byte(res.YAML), 0o644); err != nil {
+		if err := os.WriteFile(cfg.outputPath, res.YAML, 0o644); err != nil {
 			printError(stderr, "couldn't write %s: %v", cfg.outputPath, unwrapPath(err))
 			return 1
+		}
+	}
+
+	var logPath string
+	var logErr error
+	if len(res.Warnings) > 0 && (cfg.warningsLog != "" || (!cfg.quiet && len(res.Warnings) > maxShownWarnings)) {
+		logPath = cfg.warningsLog
+		if logPath == "" {
+			if cfg.toStdout {
+				logPath = filepath.Join(os.TempDir(), "ibconverter-warnings.log")
+			} else {
+				logPath = defaultWarningsLogPath(cfg.outputPath)
+			}
+		}
+		if err := writeWarningsLogFile(logPath, res); err != nil {
+			logErr = err
+			logPath = ""
 		}
 	}
 
 	if !cfg.quiet {
 		// If the YAML is going to stdout, print the summary to stderr so it stays out of the output.
 		if cfg.toStdout {
-			printSummary(stderr, res, "")
+			printSummary(stderr, res, "", logPath, logErr)
 		} else {
-			printSummary(stdout, res, cfg.outputPath)
+			printSummary(stdout, res, cfg.outputPath, logPath, logErr)
 		}
+	} else if logErr != nil {
+		printError(stderr, "couldn't save the warnings: %v", unwrapPath(logErr))
 	}
 
 	return 0
 }
 
-func printSummary(w io.Writer, res *converter.Result, savedTo string) {
+func defaultWarningsLogPath(outputPath string) string {
+	ext := filepath.Ext(outputPath)
+	base := strings.TrimSuffix(outputPath, ext)
+	if base == "" {
+		return "ibconverter-warnings.log"
+	}
+	return base + "-warnings.log"
+}
+
+func writeWarningsLogFile(path string, res *converter.Result) error {
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	writeErr := converter.WriteWarningsLog(f, res)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
+}
+
+func printSummary(w io.Writer, res *converter.Result, savedTo, logPath string, logErr error) {
 	st := styleFor(w)
 	row := func(label, value string) {
 		fmt.Fprintf(w, "%s  %s\n", st.gray(fmt.Sprintf("%-9s", label)), value)
@@ -269,6 +317,9 @@ func printSummary(w io.Writer, res *converter.Result, savedTo string) {
 	}
 	if savedTo != "" {
 		row("Saved to", st.green(savedTo))
+	}
+	if logPath != "" {
+		row("Warnings", st.yellow(logPath))
 	}
 
 	if len(res.Warnings) == 0 {
@@ -287,6 +338,9 @@ func printSummary(w io.Writer, res *converter.Result, savedTo string) {
 	}
 	if more := len(res.Warnings) - len(shown); more > 0 {
 		fmt.Fprintf(w, "  %s\n", st.gray("...and "+converter.Count(more)+" more"))
+	}
+	if logErr != nil {
+		fmt.Fprintf(w, "  %s\n", st.red("couldn't save the warnings: "+unwrapPath(logErr).Error()))
 	}
 }
 
@@ -385,6 +439,7 @@ from TotalFreedomMod and its forks. The format is detected automatically.
 		{"    --include-expired", "Keep bans that have already expired"},
 		{"    --keep-invalid-ips", "Keep IPs that Plex can't read instead of skipping them"},
 		{"    --no-header", "Leave out the comment block at the top of the file"},
+		{"    --warnings-log <path>", "Save every warning to a file (done for you when there are over 50)"},
 		{"-q, --quiet", "Don't print the summary or warnings"},
 		{"    --gui", "Open the GUI"},
 		{"-v, --version", "Print the version"},

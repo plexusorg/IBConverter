@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,146 +30,692 @@ func Convert(input []byte, opts Options) (*Result, error) {
 		return res, nil
 	}
 
-	isJSON := (trimmed[0] == '{' || trimmed[0] == '[') && json.Valid(trimmed)
-	p, err := parse(cleaned, isJSON)
+	chunks, det, err := parseToChunks(cleaned, trimmed)
 	if err != nil {
 		return nil, err
 	}
-	res.Format = p.det.detect()
-	res.Warnings = p.warnings
+	res.Format = det.detect()
 
-	// Each ban is checked on its own, so ranges of them are prepared at the same time. Labels
-	// have to be unique across the file, so they are given out afterwards, in order.
-	now := time.Now()
-	ss := spans(len(p.entries), 4096)
-	ready := make([]preparedSpan, len(ss))
-	eachSpan(ss, func(i int, s span) {
-		ready[i] = prepare(p.entries[s.from:s.to], p.det, opts, now)
-	})
-	p.entries = nil
+	return finishChunks(chunks, det, opts)
+}
 
-	total := 0
-	for _, r := range ready {
-		total += len(r.items)
+func finishChunks(chunks []*parsedChunk, det formatDetector, opts Options) (*Result, error) {
+	// A file read in one piece, like JSON, still has its bans split across cores for the steps below.
+	if len(chunks) == 1 && len(chunks[0].entries) >= 8192 {
+		c0 := chunks[0]
+		ss := spans(len(c0.entries), 4096)
+		if len(ss) > 1 {
+			split := make([]*parsedChunk, len(ss))
+			for i, s := range ss {
+				sc := &parsedChunk{
+					det:      c0.det,
+					entries:  c0.entries[s.from:s.to],
+					pool:     c0.pool,
+					expiries: c0.expiries,
+				}
+				if i == 0 {
+					sc.warnings = c0.warnings
+				}
+				split[i] = sc
+			}
+			chunks = split
+		}
 	}
-	usedLabels := make(map[string]struct{}, total)
-	res.Entries = make([]Entry, 0, total)
+
+	now := time.Now()
+	seed := maphash.MakeSeed()
+	numChunks := len(chunks)
+
+	// Check and clean up every ban, one chunk per core.
+	ready := make([]preparedChunk, numChunks)
+	if numChunks == 1 {
+		ready[0] = prepareChunk(chunks[0], det, opts, now, seed)
+		chunks[0] = nil
+	} else {
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		workers := min(runtime.GOMAXPROCS(0), numChunks)
+		for range workers {
+			wg.Go(func() {
+				for {
+					i := int(next.Add(1) - 1)
+					if i >= numChunks {
+						return
+					}
+					ready[i] = prepareChunk(chunks[i], det, opts, now, seed)
+					chunks[i] = nil
+				}
+			})
+		}
+		wg.Wait()
+	}
+
+	// Accumulate totals and entry offsets.
+	res := &Result{Format: det.detect()}
+	chunkStartIdx := make([]int, numChunks)
+	totalEntries := 0
 	for i := range ready {
 		r := &ready[i]
+		chunkStartIdx[i] = totalEntries
+		totalEntries += r.entryCount
+		res.Stats.Entries += r.entryCount
+		res.Stats.Usernames += r.usernames
+		res.Stats.UUIDs += r.uuids
+		res.Stats.IPs += r.ips
 		res.Stats.SkippedExpired += r.skippedExpired
-		for _, it := range r.items {
-			res.Warnings = append(res.Warnings, r.warnings[it.warnFrom:it.warnTo]...)
-			if it.skip {
-				continue
-			}
-			entry := it.entry
-			if opts.NumericLabels {
-				entry.Label = strconv.Itoa(len(res.Entries))
-				usedLabels[entry.Label] = struct{}{}
-			} else {
-				entry.Label = SanitizeLabel(it.candidate, usedLabels)
-				if it.candidate != "" && entry.Label != it.candidate && !strings.EqualFold(entry.Label, it.candidate) {
-					res.Warnings = append(res.Warnings, Warning{
-						Entry:   it.name,
-						Message: fmt.Sprintf("renamed label %q to %q so Plex accepts it", it.candidate, entry.Label),
-					})
-				}
-			}
-			res.Entries = append(res.Entries, entry)
-			res.Stats.Entries++
-			res.Stats.Usernames += len(entry.Usernames)
-			res.Stats.UUIDs += len(entry.UUIDs)
-			res.Stats.IPs += len(entry.IPs)
-		}
-		*r = preparedSpan{}
 	}
 
-	res.YAML = Render(res.Entries, opts)
+	// Give out unique labels, and gather the warnings in file order.
+	hasDups := false
+	if !opts.NumericLabels && totalEntries > 0 {
+		if totalEntries >= 4096 {
+			hasDups = checkLabelDuplicatesParallel(ready, totalEntries)
+		} else {
+			hasDups = true // small file: just run exact sequential pass directly
+		}
+	}
+
+	if !opts.NumericLabels && hasDups {
+		resolveLabelsSequential(ready, totalEntries, &res.Warnings)
+	} else {
+		// With numeric labels, or no two bans asking for the same label, each ban keeps the
+		// label it was cleaned up to.
+		totalWarn := 0
+		for i := range ready {
+			totalWarn += len(ready[i].parseWarnings) + len(ready[i].warnings) + ready[i].renameWarnings
+		}
+		if totalWarn > 0 {
+			res.Warnings = make([]Warning, 0, totalWarn)
+			for i := range ready {
+				r := &ready[i]
+				res.Warnings = append(res.Warnings, r.parseWarnings...)
+				if r.renameWarnings == 0 {
+					res.Warnings = append(res.Warnings, r.warnings...)
+				} else {
+					var arena stringArena
+					for j := range r.items {
+						it := &r.items[j]
+						res.Warnings = append(res.Warnings, r.warnings[it.warnFrom:it.warnTo]...)
+						if !it.skip && it.renamed {
+							res.Warnings = append(res.Warnings, Warning{
+								Entry:   arena.clone(it.name),
+								Message: arena.quotedInto("renamed label ", it.candidate, " to ", it.label, " so Plex accepts it"),
+							})
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Write the output, each chunk straight into its own part of one buffer.
+	res.YAML = renderChunks(ready, chunkStartIdx, totalEntries, opts)
 	return res, nil
 }
 
-// prepared is a ban that has been checked and cleaned up, but has no label yet. Its warnings
-// are warnings[warnFrom:warnTo] of its preparedSpan.
-type prepared struct {
-	entry            Entry
-	name             string // what warnings call the ban
-	candidate        string // the label it asks for
-	warnFrom, warnTo int
-	skip             bool
+type preparedItem struct {
+	label     string
+	candidate string
+	name      string
+	reason    string
+	message   string
+	hash      uint64
+	userOff   uint32
+	userLen   uint32
+	uuidOff   uint32
+	uuidLen   uint32
+	ipOff     uint32
+	ipLen     uint32
+	warnFrom  uint32
+	warnTo    uint32
+	skip      bool
+	renamed   bool
 }
 
-type preparedSpan struct {
-	items          []prepared
+type preparedChunk struct {
+	items          []preparedItem
+	pool           []string
+	parseWarnings  []Warning
 	warnings       []Warning
+	entryCount     int
+	usernames      int
+	uuids          int
+	ips            int
 	skippedExpired int
+	renameWarnings int
 }
 
-func prepare(raw []rawEntry, det formatDetector, opts Options, now time.Time) preparedSpan {
-	ps := preparedSpan{items: make([]prepared, 0, len(raw))}
-	for i := range raw {
-		re := raw[i]
-		raw[i] = rawEntry{} // lets the memory go as the conversion moves through the file
-		re.applyKey(det)
-		it := prepared{name: re.displayName(), warnFrom: len(ps.warnings)}
+func prepareChunk(c *parsedChunk, det formatDetector, opts Options, now time.Time, seed maphash.Seed) preparedChunk {
+	ps := preparedChunk{
+		items:         make([]preparedItem, 0, len(c.entries)),
+		pool:          make([]string, 0, len(c.pool)),
+		parseWarnings: c.warnings,
+	}
+
+	var arena stringArena
+	var users uniqueList
+	users.fold = true
+	var uuids uniqueList
+	var ips uniqueList
+
+	for i := range c.entries {
+		re := &c.entries[i]
+		rawUsers := c.pool[re.userOff : re.userOff+re.userLen]
+		rawUUIDs := c.pool[re.uuidOff : re.uuidOff+re.uuidLen]
+		rawIPs := c.pool[re.ipOff : re.ipOff+re.ipLen]
+
+		var prependedIP, prependedUUID, appliedUser string
+		if re.keyMayName && !det.sawPlexFields {
+			if det.isJSON {
+				keyIsIP := false
+				if looksLikeIPCandidate(re.mapKey) {
+					_, _, keyIsIP = validateAndNormalizeIP(re.mapKey, nil)
+				}
+				if keyIsIP {
+					prependedIP = re.mapKey
+				} else if _, keyIsUUID := NormalizeUUID(re.mapKey); keyIsUUID {
+					prependedUUID = re.mapKey
+				} else if !re.nullUsername {
+					appliedUser = re.mapKey
+				}
+			} else if !re.nullUsername {
+				appliedUser = re.mapKey
+			}
+		}
+
+		// Determine display name (same precedence as rawEntry.displayName).
+		name := re.mapKey
+		if name == "" {
+			switch {
+			case appliedUser != "":
+				name = appliedUser
+			case len(rawUsers) > 0:
+				name = rawUsers[0]
+			case prependedUUID != "":
+				name = prependedUUID
+			case len(rawUUIDs) > 0:
+				name = rawUUIDs[0]
+			case prependedIP != "":
+				name = prependedIP
+			case len(rawIPs) > 0:
+				name = rawIPs[0]
+			default:
+				name = "(unnamed)"
+			}
+		}
+
+		it := preparedItem{
+			name:     name,
+			warnFrom: uint32(len(ps.warnings)),
+		}
 
 		// AtlasMediaGroup bans can have an expiry date.
-		if re.hasExpiry {
-			date := re.expiry.Format("2006-01-02")
+		if re.expiryIdx > 0 {
+			exp := c.expiries[re.expiryIdx-1]
+			date := exp.Format("2006-01-02")
 			switch {
-			case re.expiry.Before(now) && !opts.IncludeExpired:
+			case exp.Before(now) && !opts.IncludeExpired:
 				ps.skippedExpired++
 				it.skip = true
-				ps.warnings = append(ps.warnings, Warning{Entry: it.name, Message: "skipped because it expired on " + date})
-			case re.expiry.Before(now):
-				ps.warnings = append(ps.warnings, Warning{Entry: it.name, Message: "kept even though it expired on " + date})
+				ps.warnings = append(ps.warnings, Warning{Entry: arena.clone(name), Message: arena.concat2("skipped because it expired on ", date)})
+			case exp.Before(now):
+				ps.warnings = append(ps.warnings, Warning{Entry: arena.clone(name), Message: arena.concat2("kept even though it expired on ", date)})
 			default:
-				ps.warnings = append(ps.warnings, Warning{Entry: it.name, Message: "was set to expire on " + date + ", but Plex indefinite bans don't expire, so it's now permanent"})
+				ps.warnings = append(ps.warnings, Warning{Entry: arena.clone(name), Message: arena.concat3("was set to expire on ", date, ", but Plex indefinite bans don't expire, so it's now permanent")})
 			}
 		}
 
 		if !it.skip {
-			it.entry = normalizeEntry(re, it.name, opts, &ps.warnings)
-			if len(it.entry.Usernames) == 0 && len(it.entry.UUIDs) == 0 && len(it.entry.IPs) == 0 {
-				it.skip = true
-				ps.warnings = append(ps.warnings, Warning{Entry: it.name, Message: "skipped because it has no username, UUID, or valid IP"})
+			users.reset()
+			if appliedUser != "" {
+				if u := fastTrimSpace(appliedUser); u != "" {
+					users.add(u)
+				}
 			} else {
-				it.candidate = re.labelCandidate()
+				for _, u := range rawUsers {
+					if u = fastTrimSpace(u); u != "" {
+						users.add(u)
+					}
+				}
+			}
+
+			uuids.reset()
+			if prependedUUID != "" {
+				if u, ok := NormalizeUUID(prependedUUID); ok {
+					uuids.add(u)
+				} else {
+					ps.warnings = append(ps.warnings, Warning{
+						Entry:   arena.clone(name),
+						Message: arena.quotedSingle("skipped invalid UUID ", prependedUUID, ""),
+					})
+				}
+			}
+			for _, rawUUID := range rawUUIDs {
+				if u, ok := NormalizeUUID(rawUUID); ok {
+					uuids.add(u)
+				} else {
+					ps.warnings = append(ps.warnings, Warning{
+						Entry:   arena.clone(name),
+						Message: arena.quotedSingle("skipped invalid UUID ", rawUUID, ""),
+					})
+				}
+			}
+
+			ips.reset()
+			if prependedIP != "" {
+				addNormalizedIP(prependedIP, name, opts, &ips, &ps.warnings, &arena)
+			}
+			for _, rawIP := range rawIPs {
+				addNormalizedIP(rawIP, name, opts, &ips, &ps.warnings, &arena)
+			}
+
+			if len(users.items) == 0 && len(uuids.items) == 0 && len(ips.items) == 0 {
+				it.skip = true
+				ps.warnings = append(ps.warnings, Warning{
+					Entry:   arena.clone(name),
+					Message: "skipped because it has no username, UUID, or valid IP",
+				})
+			} else {
+				it.reason = re.reason
+				it.message = re.message
+				if len(users.items) > 0 {
+					it.userOff = uint32(len(ps.pool))
+					ps.pool = append(ps.pool, users.items...)
+					it.userLen = uint32(len(users.items))
+				}
+				if len(uuids.items) > 0 {
+					it.uuidOff = uint32(len(ps.pool))
+					ps.pool = append(ps.pool, uuids.items...)
+					it.uuidLen = uint32(len(uuids.items))
+				}
+				if len(ips.items) > 0 {
+					it.ipOff = uint32(len(ps.pool))
+					ps.pool = append(ps.pool, ips.items...)
+					it.ipLen = uint32(len(ips.items))
+				}
+
+				ps.entryCount++
+				ps.usernames += int(it.userLen)
+				ps.uuids += int(it.uuidLen)
+				ps.ips += int(it.ipLen)
+
+				if !opts.NumericLabels {
+					// Determine label candidate (same precedence as rawEntry.labelCandidate).
+					var cand string
+					switch {
+					case appliedUser != "" && strings.EqualFold(re.mapKey, appliedUser):
+						cand = appliedUser
+					case len(rawUsers) == 1 && appliedUser == "" && strings.EqualFold(re.mapKey, rawUsers[0]):
+						cand = rawUsers[0]
+					case re.mapKey != "":
+						cand = re.mapKey
+					case appliedUser != "":
+						cand = appliedUser
+					case len(rawUsers) > 0:
+						cand = rawUsers[0]
+					case prependedUUID != "":
+						cand = prependedUUID
+					case len(rawUUIDs) > 0:
+						cand = rawUUIDs[0]
+					default:
+						cand = "ban"
+					}
+					it.candidate = cand
+					it.label = sanitizeLabelBase(cand)
+					it.hash = maphash.String(seed, it.label)
+					if cand != "" && it.label != cand && !strings.EqualFold(it.label, cand) {
+						it.renamed = true
+						ps.renameWarnings++
+					}
+				}
 			}
 		}
-		it.warnTo = len(ps.warnings)
+
+		it.warnTo = uint32(len(ps.warnings))
 		ps.items = append(ps.items, it)
 	}
 	return ps
 }
 
-// parsed holds the bans read from a file, or from one part of it, before conversion.
-type parsed struct {
-	det      formatDetector
-	entries  []rawEntry
-	warnings []Warning
+func addNormalizedIP(rawIP, name string, opts Options, ips *uniqueList, warnings *[]Warning, arena *stringArena) {
+	trimmedIP := fastTrimSpace(rawIP)
+	if trimmedIP == "" {
+		return
+	}
+	ip, wasNormalized, ok := validateAndNormalizeIP(trimmedIP, arena)
+	if !ok {
+		if opts.KeepInvalidIPs {
+			*warnings = append(*warnings, Warning{
+				Entry:   arena.clone(name),
+				Message: arena.quotedSingle("kept invalid IP ", trimmedIP, " (Plex will skip it and log a warning)"),
+			})
+			ips.add(trimmedIP)
+		} else {
+			*warnings = append(*warnings, Warning{
+				Entry:   arena.clone(name),
+				Message: arena.quotedSingle("skipped IP ", trimmedIP, " because Plex can't read it"),
+			})
+		}
+		return
+	}
+	if wasNormalized {
+		*warnings = append(*warnings, Warning{
+			Entry:   arena.clone(name),
+			Message: arena.quotedInto("changed IP ", trimmedIP, " to ", ip, " so Plex accepts it"),
+		})
+	}
+	ips.add(ip)
 }
 
-// parse reads every ban in the file. A large YAML file is cut at its top-level keys and the
-// parts are parsed at the same time, each part's YAML tree dropped as soon as its bans are read.
-// That is several times faster and keeps memory low. Anything that can't be cut safely, and
-// JSON, is parsed in one piece.
-func parse(data []byte, isJSON bool) (*parsed, error) {
-	if !isJSON {
-		if parts := splitTopLevel(data); len(parts) > 1 {
-			if p, ok := parseParts(parts); ok {
-				return p, nil
+// labelSlot is one slot of the hash tables that look for repeated labels. It holds no pointers,
+// so the garbage collector doesn't have to scan the tables.
+type labelSlot struct {
+	hash     uint64
+	chunk    uint32
+	itemPlus uint32 // 1-based index into ready[chunk].items; 0 means empty slot
+}
+
+// checkLabelDuplicatesParallel reports whether any two kept bans ask for the same label. It splits
+// the labels into shards by hash and checks the shards in parallel. False means every cleaned-up
+// label is already unique.
+func checkLabelDuplicatesParallel(ready []preparedChunk, totalEntries int) bool {
+	const numShards = 32
+	const shardShift = 59 // use top 5 bits for shard selection, low bits for table probing
+
+	numChunks := len(ready)
+	// Count entries per (chunk, shard) and pack pointer-free refs in parallel.
+	type ref struct {
+		hash  uint64
+		chunk uint32
+		item  uint32
+	}
+	buckets := make([][numShards][]ref, numChunks)
+
+	runParallel(numChunks, func(ci int) {
+		r := &ready[ci]
+		estPerShard := max(4, r.entryCount/numShards+4)
+		for s := range numShards {
+			buckets[ci][s] = make([]ref, 0, estPerShard)
+		}
+		for j := range r.items {
+			it := &r.items[j]
+			if it.skip {
+				continue
+			}
+			s := it.hash >> shardShift
+			buckets[ci][s] = append(buckets[ci][s], ref{
+				hash:  it.hash,
+				chunk: uint32(ci),
+				item:  uint32(j),
+			})
+		}
+	})
+
+	// Check each shard independently in parallel with a compact open-addressed hash table.
+	var hasDup atomic.Bool
+	runParallel(numShards, func(s int) {
+		if hasDup.Load() {
+			return
+		}
+		shardCount := 0
+		for ci := range numChunks {
+			shardCount += len(buckets[ci][s])
+		}
+		if shardCount <= 1 {
+			return
+		}
+		capPow2 := 16
+		for capPow2 < shardCount*2 {
+			capPow2 <<= 1
+		}
+		mask := uint64(capPow2 - 1)
+		table := make([]labelSlot, capPow2)
+
+		for ci := range numChunks {
+			if hasDup.Load() {
+				return
+			}
+			for _, rf := range buckets[ci][s] {
+				idx := rf.hash & mask
+				for {
+					sl := &table[idx]
+					if sl.itemPlus == 0 {
+						sl.hash = rf.hash
+						sl.chunk = rf.chunk
+						sl.itemPlus = rf.item + 1
+						break
+					}
+					if sl.hash == rf.hash {
+						existing := ready[sl.chunk].items[sl.itemPlus-1].label
+						cur := ready[rf.chunk].items[rf.item].label
+						if existing == cur {
+							hasDup.Store(true)
+							return
+						}
+					}
+					idx = (idx + 1) & mask
+				}
+			}
+		}
+	})
+	return hasDup.Load()
+}
+
+// resolveLabelsSequential assigns unique labels in exact document order when duplicates exist
+// (or for small files where a single sequential pass is faster than sharding).
+func resolveLabelsSequential(ready []preparedChunk, totalEntries int, warnings *[]Warning) {
+	used := make(map[string]struct{}, totalEntries)
+	for i := range ready {
+		r := &ready[i]
+		*warnings = append(*warnings, r.parseWarnings...)
+		for j := range r.items {
+			it := &r.items[j]
+			*warnings = append(*warnings, r.warnings[it.warnFrom:it.warnTo]...)
+			if it.skip {
+				continue
+			}
+			it.label = claimLabel(it.label, used)
+			if it.candidate != "" && it.label != it.candidate && !strings.EqualFold(it.label, it.candidate) {
+				*warnings = append(*warnings, Warning{
+					Entry:   strings.Clone(it.name),
+					Message: "renamed label " + formatQuoted(it.candidate) + " to " + formatQuoted(it.label) + " so Plex accepts it",
+				})
 			}
 		}
 	}
-	return parseWhole(data, isJSON)
 }
 
-func parseWhole(data []byte, isJSON bool) (*parsed, error) {
+func renderChunks(ready []preparedChunk, chunkStartIdx []int, totalEntries int, opts Options) []byte {
+	headerLen := 0
+	if !opts.NoHeader {
+		headerLen = len(plexHeader)
+		if totalEntries > 0 {
+			headerLen++
+		}
+	}
+	if totalEntries == 0 {
+		if headerLen == 0 {
+			return nil
+		}
+		return []byte(plexHeader)
+	}
+
+	numChunks := len(ready)
+	sizes := make([]int, numChunks)
+
+	// Measure exact rendered byte size per chunk in parallel.
+	runParallel(numChunks, func(ci int) {
+		r := &ready[ci]
+		if r.entryCount == 0 {
+			return
+		}
+		pool := r.pool
+		idx := chunkStartIdx[ci]
+		n := 0
+		if opts.NumericLabels {
+			for j := range r.items {
+				it := &r.items[j]
+				if it.skip {
+					continue
+				}
+				if idx > 0 {
+					n++
+				}
+				n += entryNumericRenderedLen(
+					idx, it.reason, it.message,
+					pool[it.userOff:it.userOff+it.userLen],
+					pool[it.uuidOff:it.uuidOff+it.uuidLen],
+					pool[it.ipOff:it.ipOff+it.ipLen],
+				)
+				idx++
+			}
+		} else {
+			for j := range r.items {
+				it := &r.items[j]
+				if it.skip {
+					continue
+				}
+				if idx > 0 {
+					n++
+				}
+				n += entryRenderedLen(
+					it.label, it.reason, it.message,
+					pool[it.userOff:it.userOff+it.userLen],
+					pool[it.uuidOff:it.uuidOff+it.uuidLen],
+					pool[it.ipOff:it.ipOff+it.ipLen],
+				)
+				idx++
+			}
+		}
+		sizes[ci] = n
+	})
+
+	offsets := make([]int, numChunks)
+	totalBytes := headerLen
+	for i, sz := range sizes {
+		offsets[i] = totalBytes
+		totalBytes += sz
+	}
+
+	out := make([]byte, totalBytes)
+	if !opts.NoHeader {
+		copy(out, plexHeader)
+		out[len(plexHeader)] = '\n'
+	}
+
+	// Render directly into each chunk's exact slice of out in parallel.
+	runParallel(numChunks, func(ci int) {
+		r := &ready[ci]
+		if r.entryCount == 0 {
+			return
+		}
+		pool := r.pool
+		idx := chunkStartIdx[ci]
+		off := offsets[ci]
+		buf := out[off : off : off+sizes[ci]]
+		if opts.NumericLabels {
+			for j := range r.items {
+				it := &r.items[j]
+				if it.skip {
+					continue
+				}
+				if idx > 0 {
+					buf = append(buf, '\n')
+				}
+				buf = appendNumericEntry(
+					buf, idx, it.reason, it.message,
+					pool[it.userOff:it.userOff+it.userLen],
+					pool[it.uuidOff:it.uuidOff+it.uuidLen],
+					pool[it.ipOff:it.ipOff+it.ipLen],
+				)
+				idx++
+			}
+		} else {
+			for j := range r.items {
+				it := &r.items[j]
+				if it.skip {
+					continue
+				}
+				if idx > 0 {
+					buf = append(buf, '\n')
+				}
+				buf = appendEntry(
+					buf, it.label, it.reason, it.message,
+					pool[it.userOff:it.userOff+it.userLen],
+					pool[it.uuidOff:it.uuidOff+it.uuidLen],
+					pool[it.ipOff:it.ipOff+it.ipLen],
+				)
+				idx++
+			}
+		}
+	})
+
+	return out
+}
+
+func runParallel(n int, fn func(i int)) {
+	if n <= 1 {
+		if n == 1 {
+			fn(0)
+		}
+		return
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	workers := min(runtime.GOMAXPROCS(0), n)
+	for range workers {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				fn(i)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// parseToChunks reads every ban in the file. A large YAML file is cut at its top-level keys and
+// fastParseYAMLPart reads the parts in parallel. JSON goes to fastParseJSON. Anything either one
+// can't read exactly the way the YAML library would goes to yaml.Unmarshal instead.
+func parseToChunks(cleaned, trimmed []byte) ([]*parsedChunk, formatDetector, error) {
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		if c, ok := fastParseJSON(trimmed); ok {
+			return []*parsedChunk{c}, c.det, nil
+		}
+		isJSON := json.Valid(trimmed)
+		c, err := parseWhole(cleaned, isJSON)
+		if err != nil {
+			return nil, formatDetector{}, err
+		}
+		return []*parsedChunk{c}, c.det, nil
+	}
+
+	if parts := splitTopLevel(cleaned); len(parts) > 1 {
+		if chunks, det, ok := parseParts(parts); ok {
+			return chunks, det, nil
+		}
+	} else {
+		if c, ok := fastParseYAMLPart(cleaned, 0); ok {
+			return []*parsedChunk{c}, c.det, nil
+		}
+	}
+
+	c, err := parseWhole(cleaned, false)
+	if err != nil {
+		return nil, formatDetector{}, err
+	}
+	return []*parsedChunk{c}, c.det, nil
+}
+
+func parseWhole(data []byte, isJSON bool) (*parsedChunk, error) {
 	var doc yaml.Node
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("couldn't read the file as YAML or JSON: %w", err)
 	}
-	p := &parsed{det: formatDetector{isJSON: isJSON}}
+	p := &parsedChunk{det: formatDetector{isJSON: isJSON}}
 	if doc.Kind == 0 || len(doc.Content) == 0 {
 		return p, nil
 	}
@@ -192,15 +738,15 @@ type part struct {
 	line int
 }
 
-// splitTopLevel cuts a block-style YAML mapping into parts of about partSize bytes, each
-// starting at a top-level key. It returns nil for a small file, and for one where a cut
-// could change what the YAML means: a top-level list, flow-style braces or brackets, document
-// markers, directives, or complex keys.
+// splitTopLevel cuts a block-style YAML mapping into parts, each starting at a top-level key.
+// It returns nil for a small file, and for one where a cut could change what the YAML means:
+// a top-level list, flow-style braces or brackets, document markers, directives, or complex keys.
 func splitTopLevel(data []byte) []part {
-	const partSize = 256 << 10
-	if len(data) < 2*partSize {
+	const minSplitSize = 128 << 10
+	if len(data) < minSplitSize {
 		return nil
 	}
+	partSize := clampInt(len(data)/(runtime.GOMAXPROCS(0)*2), 64<<10, 512<<10)
 	var parts []part
 	start, startLine, line := 0, 1, 1
 	for pos := 0; pos < len(data); line++ {
@@ -223,10 +769,21 @@ func splitTopLevel(data []byte) []part {
 	return append(parts, part{data[start:], startLine})
 }
 
-// parseParts parses the parts at the same time. It reports false if any part isn't a plain
-// YAML mapping, so the caller can parse the file in one piece instead.
-func parseParts(parts []part) (*parsed, bool) {
-	results := make([]*parsed, len(parts))
+func clampInt(v, lo, hi int) int {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+// parseParts reads the parts at the same time. A part fastParseYAMLPart can't read goes to
+// yaml.Unmarshal. It reports false if a part isn't a plain YAML mapping, so the caller can read
+// the file in one piece.
+func parseParts(parts []part) ([]*parsedChunk, formatDetector, bool) {
+	results := make([]*parsedChunk, len(parts))
 	var next atomic.Int64
 	var failed atomic.Bool
 	var wg sync.WaitGroup
@@ -237,12 +794,16 @@ func parseParts(parts []part) (*parsed, bool) {
 				if i >= len(parts) {
 					return
 				}
+				if p, ok := fastParseYAMLPart(parts[i].data, parts[i].line-1); ok {
+					results[i] = p
+					continue
+				}
 				var doc yaml.Node
 				if err := yaml.Unmarshal(parts[i].data, &doc); err != nil {
 					failed.Store(true)
 					return
 				}
-				p := &parsed{}
+				p := &parsedChunk{}
 				if len(doc.Content) > 0 {
 					root := doc.Content[0]
 					if root.Kind != yaml.MappingNode {
@@ -257,28 +818,20 @@ func parseParts(parts []part) (*parsed, bool) {
 	}
 	wg.Wait()
 	if failed.Load() {
-		return nil, false
+		return nil, formatDetector{}, false
 	}
 
-	total := 0
+	var det formatDetector
 	for _, r := range results {
-		total += len(r.entries)
+		det.merge(r.det)
 	}
-	all := &parsed{entries: make([]rawEntry, 0, total)}
-	for i, r := range results {
-		all.det.merge(r.det)
-		all.entries = append(all.entries, r.entries...)
-		all.warnings = append(all.warnings, r.warnings...)
-		results[i] = nil
-	}
-	return all, true
+	return results, det, true
 }
 
-// mapping reads a mapping of bans, keyed by player, IP, or label. lineOffset is added to the
-// line numbers in warnings, for a part that doesn't start at the top of the file.
-func (p *parsed) mapping(root *yaml.Node, lineOffset int) {
+// mapping reads a mapping of bans from a yaml.Node, for files the fast parsers can't read.
+func (p *parsedChunk) mapping(root *yaml.Node, lineOffset int) {
 	if cap(p.entries) == 0 {
-		p.entries = make([]rawEntry, 0, len(root.Content)/2)
+		p.entries = make([]slabEntry, 0, len(root.Content)/2)
 	}
 	for i := 0; i+1 < len(root.Content); i += 2 {
 		keyNode := root.Content[i]
@@ -296,12 +849,12 @@ func (p *parsed) mapping(root *yaml.Node, lineOffset int) {
 	}
 }
 
-// sequence reads a list of ban objects instead of a map, e.g. a tfreedomorg database export.
-func (p *parsed) sequence(root *yaml.Node) {
+// sequence reads a list of ban objects from a yaml.Node, for files the fast parsers can't read.
+func (p *parsedChunk) sequence(root *yaml.Node) {
 	if p.det.isJSON {
 		p.det.sawJSONObject = true
 	}
-	p.entries = make([]rawEntry, 0, len(root.Content))
+	p.entries = make([]slabEntry, 0, len(root.Content))
 	for idx, item := range root.Content {
 		if item.Kind != yaml.MappingNode {
 			p.warnings = append(p.warnings, Warning{
@@ -314,73 +867,6 @@ func (p *parsed) sequence(root *yaml.Node) {
 	}
 }
 
-type rawEntry struct {
-	mapKey    string
-	usernames []string
-	uuids     []string
-	ips       []string
-	reason    string
-	message   string
-	expiry    time.Time
-	hasExpiry bool
-
-	// keyMayName is set for a ban object with no username inside it, where the key may say
-	// who is banned. applyKey decides once the whole file has been read.
-	keyMayName   bool
-	nullUsername bool
-}
-
-// applyKey uses the key of a ban object with no username inside it. TotalFreedomMC and
-// AtlasMediaGroup always key bans by username. In tfreedomorg's JSON the key can also be an
-// IP or UUID, and then the username is missing or null. In a Plex file the key is only a label.
-func (r *rawEntry) applyKey(det formatDetector) {
-	if !r.keyMayName || det.sawPlexFields {
-		return
-	}
-	_, _, keyIsIP := ValidateAndNormalizeIP(r.mapKey)
-	_, keyIsUUID := NormalizeUUID(r.mapKey)
-	switch {
-	case det.isJSON && keyIsIP:
-		r.ips = append([]string{r.mapKey}, r.ips...)
-	case det.isJSON && keyIsUUID:
-		r.uuids = append([]string{r.mapKey}, r.uuids...)
-	case !r.nullUsername:
-		r.usernames = []string{r.mapKey}
-	}
-}
-
-func (r rawEntry) displayName() string {
-	if r.mapKey != "" {
-		return r.mapKey
-	}
-	if len(r.usernames) > 0 {
-		return r.usernames[0]
-	}
-	if len(r.uuids) > 0 {
-		return r.uuids[0]
-	}
-	if len(r.ips) > 0 {
-		return r.ips[0]
-	}
-	return "(unnamed)"
-}
-
-func (r rawEntry) labelCandidate() string {
-	if len(r.usernames) == 1 && strings.EqualFold(r.mapKey, r.usernames[0]) {
-		return r.usernames[0]
-	}
-	if r.mapKey != "" {
-		return r.mapKey
-	}
-	if len(r.usernames) > 0 {
-		return r.usernames[0]
-	}
-	if len(r.uuids) > 0 {
-		return r.uuids[0]
-	}
-	return "ban"
-}
-
 type formatDetector struct {
 	isJSON        bool
 	sawListEntry  bool
@@ -390,7 +876,6 @@ type formatDetector struct {
 	sawPlexFields bool
 }
 
-// merge adds what another part of the same file showed.
 func (d *formatDetector) merge(o formatDetector) {
 	d.sawListEntry = d.sawListEntry || o.sawListEntry
 	d.sawMapEntry = d.sawMapEntry || o.sawMapEntry
@@ -421,35 +906,46 @@ func (d formatDetector) detect() Format {
 	return FormatUnknown
 }
 
-func (p *parsed) mappingValue(key string, val *yaml.Node) (rawEntry, bool) {
+func (p *parsedChunk) mappingValue(key string, val *yaml.Node) (slabEntry, bool) {
 	switch val.Kind {
 	case yaml.SequenceNode:
 		p.det.sawListEntry = true
-		re := rawEntry{
-			mapKey: key,
-			ips:    extractStringList(val),
-		}
+		re := slabEntry{mapKey: key}
 		if _, _, isIP := ValidateAndNormalizeIP(key); isIP {
-			re.ips = append([]string{key}, re.ips...)
+			re.ipOff = uint32(len(p.pool))
+			p.pool = append(p.pool, key)
+			re.ipLen = 1
 		} else {
-			re.usernames = []string{key}
+			re.userOff = uint32(len(p.pool))
+			p.pool = append(p.pool, key)
+			re.userLen = 1
+			re.ipOff = uint32(len(p.pool))
 		}
+		before := len(p.pool)
+		p.pool = appendStringList(p.pool, val)
+		re.ipLen += uint32(len(p.pool) - before)
 		return re, true
 
 	case yaml.ScalarNode:
 		p.det.sawListEntry = true
-		re := rawEntry{
-			mapKey: key,
-		}
+		re := slabEntry{mapKey: key}
 		if _, _, isIP := ValidateAndNormalizeIP(key); isIP {
-			re.ips = []string{key}
+			re.ipOff = uint32(len(p.pool))
+			p.pool = append(p.pool, key)
+			re.ipLen = 1
 		} else {
-			re.usernames = []string{key}
+			re.userOff = uint32(len(p.pool))
+			p.pool = append(p.pool, key)
+			re.userLen = 1
 		}
 		if val.Tag != "!!null" {
 			v := strings.TrimSpace(val.Value)
 			if v != "" && v != "[]" {
-				re.ips = append(re.ips, v)
+				if re.ipLen == 0 {
+					re.ipOff = uint32(len(p.pool))
+				}
+				p.pool = append(p.pool, v)
+				re.ipLen++
 			}
 		}
 		return re, true
@@ -466,16 +962,16 @@ func (p *parsed) mappingValue(key string, val *yaml.Node) (rawEntry, bool) {
 			Entry:   key,
 			Message: "skipped entry with unsupported YAML structure",
 		})
-		return rawEntry{}, false
+		return slabEntry{}, false
 	}
 }
 
-func (p *parsed) object(mapKey string, obj *yaml.Node) rawEntry {
-	re := rawEntry{
-		mapKey: mapKey,
-	}
+func (p *parsedChunk) object(mapKey string, obj *yaml.Node) slabEntry {
+	re := slabEntry{mapKey: mapKey}
 
 	var explicitUsers []string
+	var uuids []string
+	var ips []string
 	var sawUsersField bool
 	var sawNullUsername bool
 
@@ -496,20 +992,20 @@ func (p *parsed) object(mapKey string, obj *yaml.Node) rawEntry {
 		case "users", "usernames":
 			p.det.sawPlexFields = true
 			sawUsersField = true
-			explicitUsers = append(explicitUsers, extractStringList(fv)...)
+			explicitUsers = appendStringList(explicitUsers, fv)
 		case "uuid":
 			if fv.Kind == yaml.ScalarNode && fv.Tag != "!!null" {
 				if u := strings.TrimSpace(fv.Value); u != "" {
-					re.uuids = append(re.uuids, u)
+					uuids = append(uuids, u)
 				}
 			} else if fv.Kind == yaml.SequenceNode {
-				re.uuids = append(re.uuids, extractStringList(fv)...)
+				uuids = appendStringList(uuids, fv)
 			}
 		case "uuids":
 			p.det.sawPlexFields = true
-			re.uuids = append(re.uuids, extractStringList(fv)...)
+			uuids = appendStringList(uuids, fv)
 		case "ips", "ip":
-			re.ips = append(re.ips, extractStringList(fv)...)
+			ips = appendStringList(ips, fv)
 		case "reason":
 			if fv.Kind == yaml.ScalarNode && fv.Tag != "!!null" {
 				re.reason = strings.TrimSpace(fv.Value)
@@ -526,8 +1022,7 @@ func (p *parsed) object(mapKey string, obj *yaml.Node) rawEntry {
 				if rawDate != "" {
 					parsed, ok := parseTFMExpiry(rawDate)
 					if ok {
-						re.expiry = parsed
-						re.hasExpiry = true
+						re.expiryIdx = p.addExpiry(parsed)
 					} else {
 						p.warnings = append(p.warnings, Warning{
 							Entry:   mapKey,
@@ -540,45 +1035,63 @@ func (p *parsed) object(mapKey string, obj *yaml.Node) rawEntry {
 	}
 
 	if sawUsersField {
-		// Prefer the username inside the object over the key. tfreedomorg's permbans.json
-		// keys bans by the lowercased name but keeps the original casing inside.
-		re.usernames = explicitUsers
+		if len(explicitUsers) > 0 {
+			re.userOff = uint32(len(p.pool))
+			p.pool = append(p.pool, explicitUsers...)
+			re.userLen = uint32(len(explicitUsers))
+		}
 	} else if mapKey != "" {
 		re.keyMayName = true
 		re.nullUsername = sawNullUsername
 	}
+	if len(uuids) > 0 {
+		re.uuidOff = uint32(len(p.pool))
+		p.pool = append(p.pool, uuids...)
+		re.uuidLen = uint32(len(uuids))
+	}
+	if len(ips) > 0 {
+		re.ipOff = uint32(len(p.pool))
+		p.pool = append(p.pool, ips...)
+		re.ipLen = uint32(len(ips))
+	}
 	return re
 }
 
-func extractStringList(node *yaml.Node) []string {
+func appendStringList(dst []string, node *yaml.Node) []string {
 	switch node.Kind {
 	case yaml.SequenceNode:
-		out := make([]string, 0, len(node.Content))
 		for _, item := range node.Content {
 			if item.Kind == yaml.ScalarNode && item.Tag != "!!null" {
 				v := strings.TrimSpace(item.Value)
 				if v != "" && v != "[]" {
-					out = append(out, v)
+					dst = append(dst, v)
 				}
 			}
 		}
-		return out
+		return dst
 	case yaml.ScalarNode:
 		if node.Tag == "!!null" {
-			return nil
+			return dst
 		}
 		v := strings.TrimSpace(node.Value)
 		if v == "" || v == "[]" {
-			return nil
+			return dst
 		}
-		return []string{v}
+		return append(dst, v)
 	default:
-		return nil
+		return dst
 	}
 }
 
 func parseTFMExpiry(raw string) (time.Time, bool) {
-	layouts := []string{
+	// Fast path for yyyy-MM-dd (the standard TFM format).
+	if len(raw) == 10 && raw[4] == '-' && raw[7] == '-' {
+		if t, err := time.Parse("2006-01-02", raw); err == nil {
+			return t, true
+		}
+		return time.Time{}, false
+	}
+	layouts := [...]string{
 		"2006-01-02",
 		time.RFC3339,
 		"2006-01-02T15:04:05",
@@ -592,75 +1105,20 @@ func parseTFMExpiry(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func normalizeEntry(re rawEntry, name string, opts Options, warnings *[]Warning) Entry {
-	entry := Entry{
-		Reason:  re.reason,
-		Message: re.message,
-	}
-
-	users := uniqueList{fold: true}
-	for _, u := range re.usernames {
-		if u = strings.TrimSpace(u); u != "" {
-			users.add(u)
-		}
-	}
-	entry.Usernames = users.items
-
-	uuids := uniqueList{}
-	for _, rawUUID := range re.uuids {
-		u, ok := NormalizeUUID(rawUUID)
-		if !ok {
-			*warnings = append(*warnings, Warning{
-				Entry:   name,
-				Message: fmt.Sprintf("skipped invalid UUID %q", rawUUID),
-			})
-			continue
-		}
-		uuids.add(u)
-	}
-	entry.UUIDs = uuids.items
-
-	ips := uniqueList{}
-	for _, rawIP := range re.ips {
-		trimmedIP := strings.TrimSpace(rawIP)
-		if trimmedIP == "" {
-			continue
-		}
-		ip, wasNormalized, ok := ValidateAndNormalizeIP(trimmedIP)
-		if !ok {
-			if opts.KeepInvalidIPs {
-				*warnings = append(*warnings, Warning{
-					Entry:   name,
-					Message: fmt.Sprintf("kept invalid IP %q (Plex will skip it and log a warning)", trimmedIP),
-				})
-				ips.add(trimmedIP)
-			} else {
-				*warnings = append(*warnings, Warning{
-					Entry:   name,
-					Message: fmt.Sprintf("skipped IP %q because Plex can't read it", trimmedIP),
-				})
-			}
-			continue
-		}
-		if wasNormalized {
-			*warnings = append(*warnings, Warning{
-				Entry:   name,
-				Message: fmt.Sprintf("changed IP %q to %q so Plex accepts it", trimmedIP, ip),
-			})
-		}
-		ips.add(ip)
-	}
-	entry.IPs = ips.items
-
-	return entry
-}
-
 // uniqueList collects values without repeats, comparing case-insensitively when fold is set.
 // Most bans list a few values, so it scans them, and builds a map only once a list gets long.
 type uniqueList struct {
 	fold  bool
 	items []string
 	index map[string]struct{}
+}
+
+func (l *uniqueList) reset() {
+	l.items = l.items[:0]
+	if l.index != nil {
+		clear(l.index)
+		l.index = nil
+	}
 }
 
 func (l *uniqueList) add(v string) {
@@ -672,7 +1130,7 @@ func (l *uniqueList) add(v string) {
 		l.index[key] = struct{}{}
 	} else {
 		for _, x := range l.items {
-			if x == v || l.fold && strings.EqualFold(x, v) {
+			if x == v || (l.fold && strings.EqualFold(x, v)) {
 				return
 			}
 		}

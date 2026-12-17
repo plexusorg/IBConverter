@@ -9,53 +9,71 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"unicode/utf8"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 
 	"github.com/plexusorg/IBConverter/internal/converter"
 )
 
-// previewSize is the most text the window puts in a text box. More than that makes the box
-// slow, so a bigger file shows its beginning, and Save and Copy still use all of it.
-const previewSize = 1 << 20
+// editableLimit is the largest file shown in an editable text box. A bigger one is shown in the
+// line viewer, which only asks for the lines in view.
+const editableLimit = 256 << 10
 
-// maxShownWarnings is how many warnings the Warnings dialog lists.
+// initialVirtualLines is how many lines a View carries, so the first screen needs no extra request.
+const initialVirtualLines = 256
+
+// maxLinesPerRequest is the most lines one GetLines call returns.
+const maxLinesPerRequest = 1000
+
+// maxShownWarnings is how many warnings the Warnings dialog lists. A longer list is also written
+// to a log file.
 const maxShownWarnings = 500
 
-// Service holds the Go methods the frontend calls. It keeps the input and the latest result,
-// so a big file is never sent through the window to be converted, saved, or copied.
+// Service holds the Go methods the frontend calls. It keeps the input, the latest result, and
+// line indexes for both, so a huge file is never sent to the window in one piece.
 type Service struct {
 	window  application.Window
 	lastDir string
 
-	mu     sync.Mutex
-	input  []byte
-	name   string
-	opts   converter.Options
-	result *converter.Result
+	mu              sync.Mutex
+	input           []byte
+	inputIdx        *lineIndex
+	name            string
+	opts            converter.Options
+	result          *converter.Result
+	outputIdx       *lineIndex
+	warningsLogPath string
+}
+
+// LineSlice is a range of lines returned to the virtualized viewer.
+type LineSlice struct {
+	Start int    `json:"start"`
+	Count int    `json:"count"`
+	Text  string `json:"text"`
 }
 
 // View is what the window shows after a conversion.
 type View struct {
-	Input        string   `json:"input"`        // for a loaded file: what the input box shows
-	InputPreview bool     `json:"inputPreview"` // the file is too big to show or edit in full
-	Name         string   `json:"name"`         // the loaded file's name
-	Size         string   `json:"size"`         // the loaded file's size, like "5.2 MB"
-	YAML         string   `json:"yaml"`
-	YAMLPreview  bool     `json:"yamlPreview"`
-	Format       string   `json:"format"`
-	Summary      string   `json:"summary"`
-	Warnings     []string `json:"warnings"`
-	WarningCount int      `json:"warningCount"`
-	Error        string   `json:"error"`
+	Input           string   `json:"input"`        // the whole input, or its first lines in the viewer
+	InputVirtual    bool     `json:"inputVirtual"` // the input is shown in the line viewer
+	InputLines      int      `json:"inputLines"`   // the input's line count, for the viewer
+	Name            string   `json:"name"`         // the loaded file's name
+	YAML            string   `json:"yaml"`         // the whole output, or its first lines in the viewer
+	YAMLVirtual     bool     `json:"yamlVirtual"`  // the output is shown in the line viewer
+	YAMLLines       int      `json:"yamlLines"`    // the output's line count, for the viewer
+	Format          string   `json:"format"`
+	Summary         string   `json:"summary"`
+	Warnings        []string `json:"warnings"`
+	WarningCount    int      `json:"warningCount"`
+	WarningsLogPath string   `json:"warningsLogPath"`
+	Error           string   `json:"error"`
 }
 
 // Convert converts text typed or pasted into the input box.
 func (s *Service) Convert(text string, opts converter.Options) View {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.input, s.name, s.opts = []byte(text), "", opts
+	s.input, s.inputIdx, s.name, s.opts = []byte(text), nil, "", opts
 	return s.convert()
 }
 
@@ -66,6 +84,10 @@ func (s *Service) SetOptions(opts converter.Options) View {
 	s.opts = opts
 	v := s.convert()
 	v.Name = s.name
+	if s.inputIdx != nil {
+		v.InputVirtual = true
+		v.InputLines = s.inputIdx.lines
+	}
 	return v
 }
 
@@ -73,7 +95,31 @@ func (s *Service) SetOptions(opts converter.Options) View {
 func (s *Service) Clear() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.input, s.name, s.result = nil, "", nil
+	s.input, s.inputIdx, s.name, s.result, s.outputIdx, s.warningsLogPath = nil, nil, "", nil, nil, ""
+}
+
+// GetLines returns lines of the input or the output ("input" or "output") for the line viewer.
+func (s *Service) GetLines(pane string, start, count int) LineSlice {
+	s.mu.Lock()
+	var idx *lineIndex
+	switch pane {
+	case "input":
+		idx = s.inputIdx
+	case "output":
+		idx = s.outputIdx
+	}
+	s.mu.Unlock()
+
+	if idx == nil || count <= 0 {
+		return LineSlice{}
+	}
+	count = min(count, maxLinesPerRequest)
+	actualStart, actualCount, text := idx.Slice(start, count)
+	return LineSlice{
+		Start: actualStart,
+		Count: actualCount,
+		Text:  text,
+	}
 }
 
 // OpenFile asks for a ban file and converts it. It returns nil if the dialog was cancelled.
@@ -113,7 +159,61 @@ func (s *Service) SaveFile() (string, error) {
 	if err != nil || path == "" {
 		return "", err
 	}
-	if err := os.WriteFile(path, []byte(result.YAML), 0o644); err != nil {
+	if err := os.WriteFile(path, result.YAML, 0o644); err != nil {
+		return "", err
+	}
+	s.lastDir = filepath.Dir(path)
+	return filepath.Base(path), nil
+}
+
+// OpenWarningsLog opens the warnings log in the system's app for text files, writing it first if
+// it isn't there yet.
+func (s *Service) OpenWarningsLog() error {
+	s.mu.Lock()
+	path := s.warningsLogPath
+	res := s.result
+	name := s.name
+	s.mu.Unlock()
+
+	if res == nil || len(res.Warnings) == 0 {
+		return nil
+	}
+	if path == "" {
+		var err error
+		path, err = writeAutoWarningsLog(name, res)
+		if err != nil {
+			return err
+		}
+		s.mu.Lock()
+		if s.result == res {
+			s.warningsLogPath = path
+		}
+		s.mu.Unlock()
+	}
+	return application.Get().Browser.OpenFile(path)
+}
+
+// SaveWarningsLog asks where to save every warning and writes them there.
+func (s *Service) SaveWarningsLog() (string, error) {
+	s.mu.Lock()
+	res := s.result
+	name := s.name
+	s.mu.Unlock()
+	if res == nil || len(res.Warnings) == 0 {
+		return "", nil
+	}
+	d := application.Get().Dialog.SaveFile().
+		SetFilename(defaultLogFilename(name)).
+		AddFilter("Log files", "*.log;*.txt").
+		AttachToWindow(s.window)
+	if s.lastDir != "" {
+		d.SetDirectory(s.lastDir)
+	}
+	path, err := d.PromptForSingleSelection()
+	if err != nil || path == "" {
+		return "", err
+	}
+	if err := writeWarningsLogToPath(path, res); err != nil {
 		return "", err
 	}
 	s.lastDir = filepath.Dir(path)
@@ -128,7 +228,7 @@ func (s *Service) CopyOutput() error {
 	if result == nil {
 		return nil
 	}
-	if !application.Get().Clipboard.SetText(result.YAML) {
+	if !application.Get().Clipboard.SetText(string(result.YAML)) {
 		return fmt.Errorf("the clipboard didn't accept the text")
 	}
 	return nil
@@ -147,19 +247,33 @@ func (s *Service) load(path string) (*View, error) {
 	}
 	s.lastDir = filepath.Dir(path)
 
+	// A big input goes in the line viewer, which needs an index of where its lines start.
+	var inputIdx *lineIndex
+	if len(data) > editableLimit {
+		inputIdx = buildLineIndex(data)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.input, s.name = data, filepath.Base(path)
+	s.input, s.inputIdx, s.name = data, inputIdx, filepath.Base(path)
 	v := s.convert()
-	v.Input, v.InputPreview = preview(string(data))
+	if inputIdx != nil {
+		_, _, initial := inputIdx.Slice(0, initialVirtualLines)
+		v.Input = initial
+		v.InputVirtual = true
+		v.InputLines = inputIdx.lines
+	} else {
+		v.Input = string(data)
+	}
 	v.Name = s.name
-	v.Size = fileSize(len(data))
 	return &v, nil
 }
 
 // convert converts s.input with s.opts. The caller holds s.mu.
 func (s *Service) convert() View {
 	s.result = nil
+	s.outputIdx = nil
+	s.warningsLogPath = ""
 	if len(bytes.TrimSpace(s.input)) == 0 {
 		return View{}
 	}
@@ -174,7 +288,31 @@ func (s *Service) convert() View {
 		WarningCount: len(res.Warnings),
 		Warnings:     make([]string, 0, min(len(res.Warnings), maxShownWarnings)),
 	}
-	v.YAML, v.YAMLPreview = preview(res.YAML)
+
+	// A big output gets a line index and a long list of warnings gets a log file, at the same time.
+	var wg sync.WaitGroup
+	if len(res.YAML) > editableLimit {
+		wg.Go(func() {
+			idx := buildLineIndex(res.YAML)
+			s.outputIdx = idx
+			_, _, initial := idx.Slice(0, initialVirtualLines)
+			v.YAML = initial
+			v.YAMLVirtual = true
+			v.YAMLLines = idx.lines
+		})
+	} else {
+		v.YAML = string(res.YAML)
+	}
+	if len(res.Warnings) > maxShownWarnings {
+		wg.Go(func() {
+			if path, err := writeAutoWarningsLog(s.name, res); err == nil {
+				s.warningsLogPath = path
+				v.WarningsLogPath = path
+			}
+		})
+	}
+	wg.Wait()
+
 	if res.Format != converter.FormatUnknown {
 		v.Format = string(res.Format)
 	}
@@ -187,30 +325,38 @@ func (s *Service) convert() View {
 	return v
 }
 
-// preview returns text whole if it fits in a text box, and otherwise its first lines and true.
-func preview(text string) (string, bool) {
-	if len(text) <= previewSize {
-		return text, false
+func defaultLogFilename(inputName string) string {
+	if inputName == "" {
+		return "ibconverter-warnings.log"
 	}
-	cut := strings.LastIndexByte(text[:previewSize], '\n') + 1
-	if cut == 0 {
-		// One enormous line: cut at the size, but not through the middle of a character.
-		cut = previewSize
-		for cut > 0 && !utf8.RuneStart(text[cut]) {
-			cut--
-		}
+	stem := strings.TrimSuffix(inputName, filepath.Ext(inputName))
+	if stem == "" {
+		return "ibconverter-warnings.log"
 	}
-	return text[:cut], true
+	return stem + "-warnings.log"
 }
 
-// fileSize formats a size in bytes, like "840 KB" or "5.2 MB".
-func fileSize(n int) string {
-	switch {
-	case n >= 1<<20:
-		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
-	case n >= 1<<10:
-		return fmt.Sprintf("%d KB", n>>10)
-	default:
-		return fmt.Sprintf("%d bytes", n)
+func writeAutoWarningsLog(inputName string, res *converter.Result) (string, error) {
+	dir := filepath.Join(os.TempDir(), "IBConverter")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
 	}
+	path := filepath.Join(dir, defaultLogFilename(inputName))
+	if err := writeWarningsLogToPath(path, res); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func writeWarningsLogToPath(path string, res *converter.Result) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	writeErr := converter.WriteWarningsLog(f, res)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	return closeErr
 }
