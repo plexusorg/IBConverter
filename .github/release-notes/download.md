@@ -10,6 +10,10 @@ If your Windows laptop has an ARM chip, like a Snapdragon, get [IBConverter-Wind
 
 The files starting with `IBConverter-CLI` are for running it from a command line, like on a server with no screen.
 
+### Opening it on Windows
+
+There's nothing to install. The first time you open it, Windows may say **Windows protected your PC**. Click **More info**, then **Run anyway**.
+
 ### Installing on a Mac
 
 The easiest way is to paste this into Terminal. It downloads IBConverter and puts it in your Applications folder, ready to open:
@@ -35,3 +39,13 @@ If you're wary of pasting in a command that downloads something, you can install
 - Or open IBConverter once, then open **System Settings**, go to **Privacy & Security**, scroll down to **Security**, and click **Open Anyway** next to the message about IBConverter. Open IBConverter again and click **Open Anyway**.
 
 After that, it opens like any other app.
+
+### Why the warning?
+
+The warning can look scary, but it only means IBConverter isn't code signed, which is expensive. You can still check exactly where your copy came from. Every file here was built by GitHub Actions straight from the public source code, and this release is immutable, so its files can't be changed. To check a file you downloaded, install the [GitHub CLI](https://cli.github.com/) and run this, with the name of your file:
+
+```bash
+gh attestation verify IBConverter-Windows.exe -R plexusorg/IBConverter
+```
+
+It confirms that the file was built by this repository's release workflow, and from which commit.
