@@ -20,12 +20,12 @@ tasks:
       - '"{{.TASK_EXE}}" --list'
 
   build:
-    desc: Build IBConverter for this OS, with the GUI (needs a C compiler on macOS and Linux)
+    desc: Build IBConverter for this OS, with the GUI (needs a C compiler on macOS)
     env:
-      CGO_ENABLED: '{{if eq OS "windows"}}0{{else}}1{{end}}'
+      CGO_ENABLED: '{{if eq OS "darwin"}}1{{else}}0{{end}}'
     cmds:
       - mkdir -p dist
-      - go build -tags production -trimpath -ldflags "{{.LDFLAGS}}{{if eq OS "windows"}} -H windowsgui{{end}}" -o "dist/IBConverter{{exeExt}}" .
+      - go build -tags production{{if eq OS "linux"}},purego{{end}} -trimpath -ldflags "{{.LDFLAGS}}{{if eq OS "windows"}} -H windowsgui{{end}}" -o "dist/IBConverter{{exeExt}}" .
 
   build:app:
     desc: Build IBConverter.app with its icon (macOS only)
@@ -52,11 +52,11 @@ tasks:
       - GOOS=linux GOARCH=arm64 go build -tags nogui -trimpath -ldflags "{{.LDFLAGS}}" -o dist/IBConverter-CLI-Linux-ARM .
 
   run:
-    desc: Run IBConverter, passing any flags after -- (needs a C compiler on macOS and Linux)
+    desc: Run IBConverter, passing any flags after -- (needs a C compiler on macOS)
     env:
-      CGO_ENABLED: '{{if eq OS "windows"}}0{{else}}1{{end}}'
+      CGO_ENABLED: '{{if eq OS "darwin"}}1{{else}}0{{end}}'
     cmds:
-      - go run . {{.CLI_ARGS}}
+      - go run{{if eq OS "linux"}} -tags purego{{end}} . {{.CLI_ARGS}}
 
   run:cli:
     desc: Run the command line version, passing any flags after --
@@ -68,9 +68,9 @@ tasks:
   vet:
     desc: Run go vet
     env:
-      CGO_ENABLED: '{{if eq OS "windows"}}0{{else}}1{{end}}'
+      CGO_ENABLED: '{{if eq OS "darwin"}}1{{else}}0{{end}}'
     cmds:
-      - go vet ./...
+      - go vet{{if eq OS "linux"}} -tags purego{{end}} ./...
       - go vet -tags nogui ./...
 
   clean:

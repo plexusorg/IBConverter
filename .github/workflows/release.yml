@@ -20,13 +20,8 @@ jobs:
         with:
           go-version: 'stable'
 
-      - name: Install GTK and WebKitGTK
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev
-
       - name: Run go vet
-        run: go vet ./...
+        run: CGO_ENABLED=0 go vet -tags purego ./...
 
   build-desktop:
     name: Build (${{ matrix.name }})
@@ -59,25 +54,21 @@ jobs:
             goos: linux
             goarch: amd64
             artifact: IBConverter-Linux
-            cgo: "1"
+            cgo: "0"
+            tags: ",purego"
           - name: Linux ARM
             os: ubuntu-24.04-arm
             goos: linux
             goarch: arm64
             artifact: IBConverter-Linux-ARM
-            cgo: "1"
+            cgo: "0"
+            tags: ",purego"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: 'stable'
-
-      - name: Install GTK and WebKitGTK
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev
 
       - name: Build
         shell: bash
@@ -90,7 +81,7 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VERSION="${GITHUB_REF_NAME}"; else VERSION=canary; fi
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA::7} -X main.date=${BUILD_DATE} ${{ matrix.ldflags }}"
-          go build -tags production -trimpath -ldflags="${LDFLAGS}" -o "dist/${{ matrix.artifact }}" .
+          go build -tags production${{ matrix.tags }} -trimpath -ldflags="${LDFLAGS}" -o "dist/${{ matrix.artifact }}" .
 
       - name: Check that the binary runs
         shell: bash

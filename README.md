@@ -46,8 +46,7 @@ If Plex can't use something in your list, IBConverter fixes it or leaves it out,
 
 ## Problems?
 
-- **Nothing opens on Windows 10:** install Microsoft's [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/), then try again. Windows 11 already has it.
-- **Nothing opens on Linux:** install WebKitGTK 6. On Debian or Ubuntu, that's `sudo apt install libwebkitgtk-6.0-4`.
+- **Nothing opens on Linux:** IBConverter needs GTK 4 and WebKitGTK 6. On Debian or Ubuntu, that's `sudo apt install libgtk-4-1 libwebkitgtk-6.0-4`. Open IBConverter from a terminal to see the command for other systems, or to convert without the window.
 
 ## Running it on a server
 
@@ -64,9 +63,9 @@ That saves `indefbans.yml` in the folder you ran it from. Run `./ibconverter --h
 <details>
 <summary>Building it yourself</summary>
 
-You'll need [Go](https://go.dev/dl/) 1.26 or newer. That's all on Windows. On a Mac, also run `xcode-select --install`. On Debian or Ubuntu, also run `sudo apt install gcc libgtk-4-dev libwebkitgtk-6.0-dev`.
+You'll need [Go](https://go.dev/dl/) 1.26 or newer. That's all on Windows and Linux. On a Mac, also run `xcode-select --install`.
 
-Then run `go tool task build`. The app ends up in `dist/`. On a Mac, `go tool task build:app` builds `IBConverter.app`. `go tool task build:cli` builds just the command line version, and needs only Go. Run `go tool task` to see the rest.
+Then run `go tool task build`. The app ends up in `dist/`. On a Mac, `go tool task build:app` builds `IBConverter.app`. `go tool task build:cli` builds just the command line version, which needs only Go, even on a Mac. Run `go tool task` to see the rest.
 
 </details>
 
