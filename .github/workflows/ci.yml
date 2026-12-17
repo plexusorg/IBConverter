@@ -46,17 +46,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Linux amd64
+          - name: Linux
             os: ubuntu-latest
-            output: IBConverter-linux-amd64
+            output: IBConverter-Linux
             cgo: "1"
-          - name: macOS arm64
+          - name: Mac
             os: macos-latest
-            output: IBConverter-darwin-arm64
+            output: IBConverter-Mac
             cgo: "1"
-          - name: Windows amd64
+          - name: Windows
             os: windows-latest
-            output: IBConverter-windows-amd64.exe
+            output: IBConverter-Windows.exe
+            cgo: "0"
+            ldflags: "-H windowsgui"
+          - name: Windows ARM
+            os: windows-11-arm
+            output: IBConverter-Windows-ARM.exe
             cgo: "0"
             ldflags: "-H windowsgui"
     steps:

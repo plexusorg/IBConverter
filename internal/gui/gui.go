@@ -17,7 +17,7 @@ var frontend embed.FS
 
 // After changing icon.png, run go generate ./internal/gui to refresh the Windows executable icon.
 //
-//go:generate go run github.com/tc-hib/go-winres@v0.3.3 make --in winres.json --arch amd64 --out icon
+//go:generate go run github.com/tc-hib/go-winres@v0.3.3 make --in winres.json --arch amd64,arm64 --out icon
 //go:embed icon.png
 var icon []byte
 

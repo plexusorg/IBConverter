@@ -48,8 +48,8 @@ tasks:
       CGO_ENABLED: '0'
     cmds:
       - mkdir -p dist
-      - GOOS=linux GOARCH=amd64 go build -tags nogui -trimpath -ldflags "{{.LDFLAGS}}" -o dist/IBConverter-linux-amd64-cli .
-      - GOOS=linux GOARCH=arm64 go build -tags nogui -trimpath -ldflags "{{.LDFLAGS}}" -o dist/IBConverter-linux-arm64-cli .
+      - GOOS=linux GOARCH=amd64 go build -tags nogui -trimpath -ldflags "{{.LDFLAGS}}" -o dist/IBConverter-CLI-Linux .
+      - GOOS=linux GOARCH=arm64 go build -tags nogui -trimpath -ldflags "{{.LDFLAGS}}" -o dist/IBConverter-CLI-Linux-ARM .
 
   run:
     desc: Run IBConverter, passing any flags after -- (needs a C compiler on macOS and Linux)

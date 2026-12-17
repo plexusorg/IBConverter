@@ -40,24 +40,31 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Windows amd64
+          - name: Windows
             os: windows-latest
             goos: windows
             goarch: amd64
-            artifact: IBConverter-windows-amd64.exe
+            artifact: IBConverter-Windows.exe
             cgo: "0"
             ldflags: "-H windowsgui"
-          - name: Linux amd64
+          - name: Windows ARM
+            os: windows-11-arm
+            goos: windows
+            goarch: arm64
+            artifact: IBConverter-Windows-ARM.exe
+            cgo: "0"
+            ldflags: "-H windowsgui"
+          - name: Linux
             os: ubuntu-latest
             goos: linux
             goarch: amd64
-            artifact: IBConverter-linux-amd64
+            artifact: IBConverter-Linux
             cgo: "1"
-          - name: Linux arm64
+          - name: Linux ARM
             os: ubuntu-24.04-arm
             goos: linux
             goarch: arm64
-            artifact: IBConverter-linux-arm64
+            artifact: IBConverter-Linux-ARM
             cgo: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -102,7 +109,7 @@ jobs:
           path: dist/${{ matrix.artifact }}
 
   build-macos:
-    name: Build (macOS)
+    name: Build (Mac)
     needs: vet
     runs-on: macos-latest
     permissions:
@@ -133,33 +140,33 @@ jobs:
           build amd64 x86_64
           lipo -create -output dist/IBConverter dist/IBConverter-arm64 dist/IBConverter-amd64
           sh scripts/bundle-macos.sh dist/IBConverter "${VERSION}" dist
-          ditto -c -k --keepParent dist/IBConverter.app dist/IBConverter-macos.zip
+          ditto -c -k --keepParent dist/IBConverter.app dist/IBConverter-Mac.zip
 
           for arch in arm64 amd64; do
             GOARCH="$arch" CGO_ENABLED=0 go build -tags nogui -trimpath -ldflags="${LDFLAGS}" -o "dist/IBConverter-cli-$arch" .
           done
-          lipo -create -output dist/IBConverter-macos-cli dist/IBConverter-cli-arm64 dist/IBConverter-cli-amd64
-          codesign --force --sign - dist/IBConverter-macos-cli
+          lipo -create -output dist/IBConverter-CLI-Mac dist/IBConverter-cli-arm64 dist/IBConverter-cli-amd64
+          codesign --force --sign - dist/IBConverter-CLI-Mac
 
       - name: Check that the binaries run
         run: |
           dist/IBConverter.app/Contents/MacOS/IBConverter --version
-          dist/IBConverter-macos-cli --version
+          dist/IBConverter-CLI-Mac --version
 
       - name: Attest build provenance (SLSA)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            dist/IBConverter-macos.zip
-            dist/IBConverter-macos-cli
+            dist/IBConverter-Mac.zip
+            dist/IBConverter-CLI-Mac
 
       - name: Upload release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: asset-macos
+          name: asset-mac
           path: |
-            dist/IBConverter-macos.zip
-            dist/IBConverter-macos-cli
+            dist/IBConverter-Mac.zip
+            dist/IBConverter-CLI-Mac
 
   build-headless-cli:
     name: Build command line versions
@@ -185,24 +192,26 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then VERSION="${GITHUB_REF_NAME}"; else VERSION=canary; fi
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           LDFLAGS="-s -w -X main.version=${VERSION} -X main.commit=${GITHUB_SHA::7} -X main.date=${BUILD_DATE}"
-          GOOS=linux GOARCH=amd64 go build -tags nogui -trimpath -ldflags="${LDFLAGS}" -o dist/IBConverter-linux-amd64-cli .
-          GOOS=linux GOARCH=arm64 go build -tags nogui -trimpath -ldflags="${LDFLAGS}" -o dist/IBConverter-linux-arm64-cli .
-          GOOS=windows GOARCH=amd64 go build -tags nogui -trimpath -ldflags="${LDFLAGS}" -o dist/IBConverter-windows-amd64-cli.exe .
-          ./dist/IBConverter-linux-amd64-cli --version
+          GOOS=linux GOARCH=amd64 go build -tags nogui -trimpath -ldflags="${LDFLAGS}" -o dist/IBConverter-CLI-Linux .
+          GOOS=linux GOARCH=arm64 go build -tags nogui -trimpath -ldflags="${LDFLAGS}" -o dist/IBConverter-CLI-Linux-ARM .
+          GOOS=windows GOARCH=amd64 go build -tags nogui -trimpath -ldflags="${LDFLAGS}" -o dist/IBConverter-CLI-Windows.exe .
+          GOOS=windows GOARCH=arm64 go build -tags nogui -trimpath -ldflags="${LDFLAGS}" -o dist/IBConverter-CLI-Windows-ARM.exe .
+          ./dist/IBConverter-CLI-Linux --version
 
       - name: Attest build provenance (SLSA)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            dist/IBConverter-linux-amd64-cli
-            dist/IBConverter-linux-arm64-cli
-            dist/IBConverter-windows-amd64-cli.exe
+            dist/IBConverter-CLI-Linux
+            dist/IBConverter-CLI-Linux-ARM
+            dist/IBConverter-CLI-Windows.exe
+            dist/IBConverter-CLI-Windows-ARM.exe
 
       - name: Upload release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: asset-cli
-          path: dist/IBConverter-*-cli*
+          path: dist/IBConverter-CLI-*
 
   release:
     name: Publish Immutable Release
@@ -234,6 +243,16 @@ jobs:
         with:
           subject-path: dist/SHA256SUMS.txt
 
+      - name: Write the release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            if [ -f ".github/release-notes/${TAG}.md" ]; then cat ".github/release-notes/${TAG}.md"; echo; fi
+            sed "s/{tag}/${TAG}/g" .github/release-notes/download.md
+          } > notes.md
+          cat notes.md
+
       - name: Create draft release with all assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -243,6 +262,7 @@ jobs:
             --draft \
             --verify-tag \
             --title "IBConverter ${TAG}" \
+            --notes-file notes.md \
             --generate-notes \
             dist/*
 
