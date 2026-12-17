@@ -1,6 +1,9 @@
 package converter
 
-import "fmt"
+import (
+	"fmt"
+	"strconv"
+)
 
 // Format is the kind of ban file Convert detected.
 type Format string
@@ -61,12 +64,25 @@ func (s Stats) Summary() string {
 		Plural(s.IPs, "IP", "IPs"))
 }
 
-// Plural formats n followed by the singular or plural form of a word.
+// Plural formats n followed by the singular or plural form of a word, like "1 entry" or
+// "12,500 entries".
 func Plural(n int, singular, plural string) string {
 	if n == 1 {
-		return fmt.Sprintf("%d %s", n, singular)
+		return "1 " + singular
 	}
-	return fmt.Sprintf("%d %s", n, plural)
+	return Count(n) + " " + plural
+}
+
+// Count formats n with commas between thousands, like "12,500".
+func Count(n int) string {
+	s := strconv.Itoa(n)
+	if n < 0 {
+		return "-" + Count(-n)
+	}
+	for i := len(s) - 3; i > 0; i -= 3 {
+		s = s[:i] + "," + s[i:]
+	}
+	return s
 }
 
 // Result is what Convert returns: the Plex YAML, plus the detected format, warnings, and counts.

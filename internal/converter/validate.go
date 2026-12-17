@@ -82,40 +82,40 @@ func ValidateAndNormalizeIP(raw string) (string, bool, bool) {
 		if strings.Contains(s, "/") || strings.Contains(s, ":") {
 			return "", false, false
 		}
-		octets := strings.Split(s, ".")
-		// TFM's fuzzyIpMatch allowed short forms like "192.0.*" and "192.*", but Plex needs
-		// all four octets, so pad them out with *.
-		if len(octets) >= 2 && len(octets) < 4 && octets[len(octets)-1] == "*" {
-			for len(octets) < 4 {
-				octets = append(octets, "*")
-			}
-			normalized = true
-		}
-		if len(octets) != 4 {
+		n := strings.Count(s, ".") + 1
+		if n < 2 || n > 4 {
 			return "", false, false
 		}
-		for _, oct := range octets {
-			if oct == "*" {
-				continue
-			}
-			if !isValidIPv4Octet(oct) {
+		rest := s
+		last := ""
+		for range n {
+			last, rest, _ = strings.Cut(rest, ".")
+			if last != "*" && !isValidIPv4Octet(last) {
 				return "", false, false
 			}
 		}
-		return strings.Join(octets, "."), normalized, true
+		if n < 4 {
+			// TFM's fuzzyIpMatch allowed short forms like "192.0.*" and "192.*", but Plex needs
+			// all four octets, so pad them out with *.
+			if last != "*" {
+				return "", false, false
+			}
+			return s + strings.Repeat(".*", 4-n), true, true
+		}
+		return s, normalized, true
 	}
 
 	// CIDR ranges like 192.0.2.0/24
 	if strings.Contains(s, "/") {
-		parts := strings.Split(s, "/")
-		if len(parts) != 2 {
+		host, bits, _ := strings.Cut(s, "/")
+		if strings.Contains(bits, "/") {
 			return "", false, false
 		}
-		addr, err := parseAddr(parts[0])
+		addr, err := parseAddr(host)
 		if err != nil {
 			return "", false, false
 		}
-		prefix, err := strconv.Atoi(parts[1])
+		prefix, err := strconv.Atoi(bits)
 		if err != nil {
 			return "", false, false
 		}
@@ -194,22 +194,27 @@ func isYAMLLineBreak(r rune) bool {
 // SanitizeLabel turns candidate into a label Plex accepts. If that label is already in used,
 // it adds -2, -3, and so on. The returned label is added to used.
 func SanitizeLabel(candidate string, used map[string]struct{}) string {
-	var b strings.Builder
-	for _, r := range strings.TrimSpace(candidate) {
-		switch {
-		case isYAMLLineBreak(r):
-			b.WriteByte(' ')
-		case r == '.':
-			b.WriteByte('_')
-		default:
-			b.WriteRune(r)
+	base := candidate
+	// Most names are already fine as labels, and then nothing needs rebuilding.
+	if base == "" || len(base) > MaxPlexLabelLength || base != strings.TrimSpace(base) ||
+		strings.ContainsAny(base, ".\n\r\u0085\u2028\u2029") {
+		var b strings.Builder
+		for _, r := range strings.TrimSpace(candidate) {
+			switch {
+			case isYAMLLineBreak(r):
+				b.WriteByte(' ')
+			case r == '.':
+				b.WriteByte('_')
+			default:
+				b.WriteRune(r)
+			}
 		}
+		base = strings.TrimSpace(b.String())
+		if base == "" {
+			base = "ban"
+		}
+		base = truncateRunes(base, MaxPlexLabelLength)
 	}
-	base := strings.TrimSpace(b.String())
-	if base == "" {
-		base = "ban"
-	}
-	base = truncateRunes(base, MaxPlexLabelLength)
 
 	if _, exists := used[base]; !exists {
 		used[base] = struct{}{}

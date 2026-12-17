@@ -275,16 +275,24 @@ func printSummary(w io.Writer, res *converter.Result, savedTo string) {
 		return
 	}
 	fmt.Fprintf(w, "\n%s\n", st.yellow(converter.Plural(len(res.Warnings), "warning", "warnings")))
+	shown := res.Warnings[:min(len(res.Warnings), maxShownWarnings)]
 	width := 0
-	for _, warn := range res.Warnings {
+	for _, warn := range shown {
 		width = max(width, utf8.RuneCountInString(warn.Entry))
 	}
 	width = min(width, 24)
-	for _, warn := range res.Warnings {
+	for _, warn := range shown {
 		pad := max(0, width-utf8.RuneCountInString(warn.Entry))
 		fmt.Fprintf(w, "  %s%s  %s\n", st.cyan(warn.Entry), strings.Repeat(" ", pad), warn.Message)
 	}
+	if more := len(res.Warnings) - len(shown); more > 0 {
+		fmt.Fprintf(w, "  %s\n", st.gray("...and "+converter.Count(more)+" more"))
+	}
 }
+
+// maxShownWarnings is how many warnings the summary lists. A huge file can have hundreds of
+// thousands, and nobody reads past the first screenful.
+const maxShownWarnings = 50
 
 func printError(w io.Writer, format string, args ...any) {
 	fmt.Fprintf(w, "%s %s\n", styleFor(w).red("Error:"), fmt.Sprintf(format, args...))
