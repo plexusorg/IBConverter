@@ -8,6 +8,30 @@
 
 If your Windows laptop has an ARM chip, like a Snapdragon, get [IBConverter-Windows-ARM.exe](https://github.com/plexusorg/IBConverter/releases/download/{tag}/IBConverter-Windows-ARM.exe) instead. On a Linux computer with an ARM chip, like a Raspberry Pi, get [IBConverter-Linux-ARM](https://github.com/plexusorg/IBConverter/releases/download/{tag}/IBConverter-Linux-ARM).
 
-On a Mac, unzip it and drag IBConverter into your Applications folder. The first time you open it, your Mac may stop it because it can't check who made it. Open **System Settings**, go to **Privacy & Security**, and click **Open Anyway**.
-
 The files starting with `IBConverter-CLI` are for running it from a command line, like on a server with no screen.
+
+### Installing on a Mac
+
+The easiest way is to paste this into Terminal. It downloads IBConverter and puts it in your Applications folder, ready to open:
+
+```bash
+curl -fsSL -o /tmp/IBConverter.zip https://github.com/plexusorg/IBConverter/releases/download/{tag}/IBConverter-Mac.zip && ditto -x -k /tmp/IBConverter.zip /Applications
+```
+
+For the command line version, paste this instead:
+
+```bash
+curl -fsSL -o ibconverter https://github.com/plexusorg/IBConverter/releases/download/{tag}/IBConverter-CLI-Mac && chmod +x ibconverter
+```
+
+If you're wary of pasting in a command that downloads something, you can install it by hand. Download [IBConverter-Mac.zip](https://github.com/plexusorg/IBConverter/releases/download/{tag}/IBConverter-Mac.zip), open it, and drag **IBConverter** into your **Applications** folder. Your Mac won't open it the first time, because IBConverter isn't notarized by Apple, so you'll need to allow it once, in one of two ways:
+
+- Run this in Terminal, then open IBConverter as usual:
+
+  ```bash
+  xattr -cr /Applications/IBConverter.app
+  ```
+
+- Or open IBConverter once, then open **System Settings**, go to **Privacy & Security**, scroll down to **Security**, and click **Open Anyway** next to the message about IBConverter. Open IBConverter again and click **Open Anyway**.
+
+After that, it opens like any other app.
