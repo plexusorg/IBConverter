@@ -648,12 +648,7 @@ func writeSmallWarningsLog(path string, sr *converter.StreamResult) error {
 	if err != nil {
 		return err
 	}
-	res := &converter.Result{
-		Format:   sr.Format,
-		Warnings: sr.Warnings,
-		Stats:    sr.Stats,
-	}
-	writeErr := converter.WriteWarningsLog(f, res)
+	writeErr := converter.WriteWarningsLog(f, sr)
 	closeErr := f.Close()
 	if writeErr != nil {
 		return writeErr

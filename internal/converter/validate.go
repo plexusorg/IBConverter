@@ -5,7 +5,6 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 // MaxPlexLabelLength matches PunishmentManager.IndefiniteBan.MAX_LABEL_LENGTH in Plex.
@@ -371,23 +370,6 @@ func isValidIPv4Octet(s string) bool {
 	}
 }
 
-// IsValidPlexLabel reports whether Plex accepts label: not empty, no dots or line breaks,
-// and at most MaxPlexLabelLength characters.
-func IsValidPlexLabel(label string) bool {
-	if label == "" || strings.IndexByte(label, '.') >= 0 {
-		return false
-	}
-	if utf8.RuneCountInString(label) > MaxPlexLabelLength {
-		return false
-	}
-	for _, r := range label {
-		if isYAMLLineBreak(r) {
-			return false
-		}
-	}
-	return true
-}
-
 func isYAMLLineBreak(r rune) bool {
 	return r == '\n' || r == '\r' || r == '\u0085' || r == '\u2028' || r == '\u2029'
 }
@@ -431,29 +413,6 @@ func sanitizeLabelBase(candidate string) string {
 		base = truncateRunes(base, MaxPlexLabelLength)
 	}
 	return base
-}
-
-// SanitizeLabel turns candidate into a label Plex accepts. If that label is already in used,
-// it adds -2, -3, and so on. The returned label is added to used.
-func SanitizeLabel(candidate string, used map[string]struct{}) string {
-	return claimLabel(sanitizeLabelBase(candidate), used)
-}
-
-func claimLabel(base string, used map[string]struct{}) string {
-	if _, exists := used[base]; !exists {
-		used[base] = struct{}{}
-		return base
-	}
-
-	for i := 2; ; i++ {
-		suffix := "-" + strconv.Itoa(i)
-		trimmed := truncateRunes(base, MaxPlexLabelLength-len(suffix))
-		label := trimmed + suffix
-		if _, exists := used[label]; !exists {
-			used[label] = struct{}{}
-			return label
-		}
-	}
 }
 
 func truncateRunes(s string, maxRunes int) string {

@@ -10,7 +10,7 @@ import (
 
 // bytesToString returns a read-only string view of b with zero allocation.
 // The caller must guarantee b is not mutated while the string is in use and that the
-// string does not escape Convert's lifetime without being copied.
+// string does not outlive the conversion without being copied.
 func bytesToString(b []byte) string {
 	if len(b) == 0 {
 		return ""
@@ -58,13 +58,6 @@ func (p *parsedChunk) reset() {
 	p.expiries = p.expiries[:0]
 	clear(p.warnings)
 	p.warnings = p.warnings[:0]
-}
-
-// fastParseYAMLPart reads a block-style YAML mapping straight into bans, without building a
-// yaml.Node tree. It returns false for anything it can't read exactly the way yaml.Unmarshal
-// would, so the caller can use yaml.Unmarshal instead.
-func fastParseYAMLPart(data []byte, lineOffset int) (*parsedChunk, bool) {
-	return fastParseYAMLPartInto(nil, data, lineOffset)
 }
 
 func fastParseYAMLPartInto(dst *parsedChunk, data []byte, lineOffset int) (*parsedChunk, bool) {

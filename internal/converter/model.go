@@ -7,7 +7,7 @@ import (
 	"strconv"
 )
 
-// Format is the kind of ban file Convert detected.
+// Format is the kind of ban file ConvertStream detected.
 type Format string
 
 const (
@@ -32,17 +32,7 @@ type Options struct {
 	NoHeader bool
 }
 
-// Entry is one ban in the Plex output.
-type Entry struct {
-	Label     string
-	Reason    string
-	Message   string
-	Usernames []string
-	UUIDs     []string
-	IPs       []string
-}
-
-// Warning is something Convert changed or skipped. Entry names the ban it's about.
+// Warning is something ConvertStream changed or skipped. Entry names the ban it's about.
 type Warning struct {
 	Entry   string
 	Message string
@@ -97,14 +87,6 @@ func Count(n int) string {
 		digits++
 	}
 	return string(buf[pos:])
-}
-
-// Result is what Convert returns: the Plex YAML, plus the detected format, warnings, and counts.
-type Result struct {
-	Format   Format
-	YAML     []byte
-	Warnings []Warning
-	Stats    Stats
 }
 
 // StreamOptions configures ConvertStream.
@@ -169,7 +151,7 @@ func WriteWarningsSummary(w *bufio.Writer, format Format, stats Stats, warningCo
 }
 
 // WriteWarningsLog writes a short summary and then every warning in res to w.
-func WriteWarningsLog(w io.Writer, res *Result) error {
+func WriteWarningsLog(w io.Writer, res *StreamResult) error {
 	bw := bufio.NewWriterSize(w, 64<<10)
 	fmt.Fprintf(bw, "IBConverter warnings log\n")
 	if res.Format != FormatUnknown {

@@ -3,7 +3,6 @@ package converter
 import (
 	"fmt"
 	"strconv"
-	"strings"
 )
 
 const plexHeader = `# Plex Indefinite Bans File
@@ -15,62 +14,6 @@ const plexHeader = `# Plex Indefinite Bans File
 #
 # If you want to get someone's UUID, use https://api.ashcon.app/mojang/v2/user/<username>
 `
-
-// Render writes entries in the same layout Plex uses for indefbans.yml (see IndefiniteBanYaml.java).
-func Render(entries []Entry, opts Options) []byte {
-	headerLen := 0
-	if !opts.NoHeader {
-		headerLen = len(plexHeader)
-		if len(entries) > 0 {
-			headerLen++
-		}
-	}
-	if len(entries) == 0 {
-		if headerLen == 0 {
-			return nil
-		}
-		return []byte(plexHeader)
-	}
-
-	ss := spans(len(entries), 4096)
-	sizes := make([]int, len(ss))
-	eachSpan(ss, func(i int, s span) {
-		n := 0
-		for j := s.from; j < s.to; j++ {
-			if j > 0 {
-				n++
-			}
-			e := &entries[j]
-			n += entryRenderedLen(e.Label, e.Reason, e.Message, e.Usernames, e.UUIDs, e.IPs)
-		}
-		sizes[i] = n
-	})
-
-	offsets := make([]int, len(ss))
-	total := headerLen
-	for i, sz := range sizes {
-		offsets[i] = total
-		total += sz
-	}
-
-	out := make([]byte, total)
-	if !opts.NoHeader {
-		copy(out, plexHeader)
-		out[len(plexHeader)] = '\n'
-	}
-
-	eachSpan(ss, func(i int, s span) {
-		buf := out[offsets[i] : offsets[i] : offsets[i]+sizes[i]]
-		for j := s.from; j < s.to; j++ {
-			if j > 0 {
-				buf = append(buf, '\n')
-			}
-			e := &entries[j]
-			buf = appendEntry(buf, e.Label, e.Reason, e.Message, e.Usernames, e.UUIDs, e.IPs)
-		}
-	})
-	return out
-}
 
 func entryRenderedLen(label, reason, message string, usernames, uuids, ips []string) int {
 	n := labelKeyLen(label) + 2 // ":\n"
@@ -422,15 +365,6 @@ func appendQuotedYAML(dst []byte, s string) []byte {
 		}
 	}
 	return append(dst, '"')
-}
-
-// quoteYAMLString returns s as a double-quoted string that reads the same in YAML 1.1 and 1.2.
-func quoteYAMLString(s string) string {
-	var b strings.Builder
-	b.Grow(quotedYAMLLen(s))
-	buf := appendQuotedYAML(make([]byte, 0, quotedYAMLLen(s)), s)
-	b.Write(buf)
-	return b.String()
 }
 
 // formatQuoted returns a Go-quoted string like fmt.Sprintf("%q", s), avoiding reflection for

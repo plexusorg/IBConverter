@@ -2,7 +2,6 @@ package converter
 
 import (
 	"runtime"
-	"sync"
 )
 
 // span is a range of a list, from (inclusive) to (exclusive).
@@ -17,17 +16,4 @@ func spans(n, minSize int) []span {
 		out[i] = span{i * n / k, (i + 1) * n / k}
 	}
 	return out
-}
-
-// eachSpan runs fn on every span at the same time and waits for all of them.
-func eachSpan(ss []span, fn func(i int, s span)) {
-	if len(ss) == 1 {
-		fn(0, ss[0])
-		return
-	}
-	var wg sync.WaitGroup
-	for i, s := range ss {
-		wg.Go(func() { fn(i, s) })
-	}
-	wg.Wait()
 }
