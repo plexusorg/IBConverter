@@ -1,0 +1,298 @@
+/* Plain HTML controls already look native on macOS and Linux, so most styling here is
+   shared layout. Windows gets WinUI-style controls on top of the Mica background. */
+
+:root {
+  color-scheme: light dark;
+  --accent: #0067c0;
+  --gap: 12px;
+  --radius: 6px;
+  --text: CanvasText;
+  --muted: GrayText;
+  --line: color-mix(in srgb, CanvasText 18%, transparent);
+  --field: Field;
+  --surface: Canvas;
+  font: 13px/1.4 -apple-system, system-ui, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  background: var(--surface);
+  color: var(--text);
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px var(--gap);
+}
+
+.divider {
+  align-self: stretch;
+  width: 1px;
+  margin: 4px 6px;
+  background: var(--line);
+}
+
+label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-right: 6px;
+}
+
+input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+button {
+  font: inherit;
+}
+
+.panes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--gap);
+  padding: 0 var(--gap);
+  min-height: 0;
+}
+
+.pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.pane-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  margin: 0 2px 6px;
+}
+
+.pane-header h2 {
+  margin: 0;
+  font-size: inherit;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+#format,
+#status {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#status {
+  flex: 1;
+}
+
+textarea {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  outline: none;
+  background: var(--field);
+  color: var(--text);
+  font: 12px/1.5 ui-monospace, "Cascadia Mono", Consolas, "SF Mono", Menlo, monospace;
+  resize: none;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  cursor: text;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+textarea:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+textarea::placeholder {
+  color: var(--muted);
+}
+
+dialog {
+  width: min(760px, 90vw);
+  padding: 20px 24px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.28);
+}
+
+dialog::backdrop {
+  background: rgba(0, 0, 0, 0.3);
+}
+
+dialog h2 {
+  margin: 0 0 12px;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+dialog ul {
+  max-height: 55vh;
+  margin: 0 0 20px;
+  padding: 0;
+  overflow: auto;
+  list-style: none;
+  font: 12px/1.5 ui-monospace, "Cascadia Mono", Consolas, "SF Mono", Menlo, monospace;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+dialog li + li {
+  margin-top: 6px;
+}
+
+dialog form {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.drop-hint {
+  position: fixed;
+  inset: 8px;
+  display: none;
+  place-items: center;
+  border: 2px dashed var(--accent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  font-size: 16px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+body.file-drop-target-active .drop-hint {
+  display: grid;
+}
+
+/* Windows: WinUI colors and controls. */
+
+[data-platform="windows"] {
+  --radius: 4px;
+  --text: rgba(0, 0, 0, 0.896);
+  --muted: rgba(0, 0, 0, 0.606);
+  --disabled: rgba(0, 0, 0, 0.361);
+  --line: rgba(0, 0, 0, 0.0578);
+  --line-strong: rgba(0, 0, 0, 0.4458);
+  --fill: rgba(255, 255, 255, 0.7);
+  --fill-hover: rgba(249, 249, 249, 0.5);
+  --fill-pressed: rgba(249, 249, 249, 0.3);
+  --field: rgba(255, 255, 255, 0.7);
+  --surface: #f9f9f9;
+  --accent-fill: var(--accent);
+  --on-accent: #fff;
+  font: 14px/20px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  [data-platform="windows"] {
+    --text: #fff;
+    --muted: rgba(255, 255, 255, 0.786);
+    --disabled: rgba(255, 255, 255, 0.3628);
+    --line: rgba(255, 255, 255, 0.0698);
+    --line-strong: rgba(255, 255, 255, 0.5442);
+    --fill: rgba(255, 255, 255, 0.0605);
+    --fill-hover: rgba(255, 255, 255, 0.0837);
+    --fill-pressed: rgba(255, 255, 255, 0.0326);
+    --field: rgba(255, 255, 255, 0.0605);
+    --surface: #2b2b2b;
+    --accent-fill: color-mix(in srgb, var(--accent) 55%, white);
+    --on-accent: #000;
+  }
+}
+
+[data-platform="windows"] body {
+  background: transparent;
+}
+
+[data-platform="windows"] button {
+  min-height: 32px;
+  padding: 5px 12px 6px;
+  border: 1px solid var(--line);
+  border-bottom-color: color-mix(in srgb, var(--line-strong) 35%, transparent);
+  border-radius: var(--radius);
+  background: var(--fill);
+  color: var(--text);
+}
+
+[data-platform="windows"] button:hover:not(:disabled) {
+  background: var(--fill-hover);
+}
+
+[data-platform="windows"] button:active:not(:disabled) {
+  background: var(--fill-pressed);
+  color: var(--muted);
+}
+
+[data-platform="windows"] button:disabled {
+  color: var(--disabled);
+}
+
+[data-platform="windows"] button.accent {
+  border-color: transparent;
+  background: var(--accent-fill);
+  color: var(--on-accent);
+}
+
+[data-platform="windows"] button.accent:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-fill) 90%, transparent);
+}
+
+[data-platform="windows"] button.accent:active:not(:disabled) {
+  background: color-mix(in srgb, var(--accent-fill) 80%, transparent);
+  color: color-mix(in srgb, var(--on-accent) 80%, transparent);
+}
+
+[data-platform="windows"] button.accent:disabled {
+  background: var(--fill);
+  color: var(--disabled);
+}
+
+[data-platform="windows"] input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  accent-color: var(--accent-fill);
+}
+
+[data-platform="windows"] textarea {
+  border-bottom-color: var(--line-strong);
+}
+
+[data-platform="windows"] textarea:focus {
+  border-color: var(--line);
+  border-bottom: 2px solid var(--accent-fill);
+  padding-bottom: 7px;
+  box-shadow: none;
+}
+
+[data-platform="windows"] dialog {
+  border-color: var(--line);
+}

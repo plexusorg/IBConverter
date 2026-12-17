@@ -1,0 +1,21 @@
+# Binaries
+IBConverter
+IBConverter.exe
+IBConverter-*
+*.exe
+*.out
+dist/
+
+# Local sample ban files
+samples/
+
+# Test & coverage artifacts
+*.test
+coverage.out
+
+# IDE
+.idea/
+.mcp.json
+.claude/settings.local.json
+.vscode/
+.DS_Store

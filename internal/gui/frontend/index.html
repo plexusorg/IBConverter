@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>IBConverter</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body data-file-drop-target>
+  <header class="bar">
+    <button id="open">Open File...</button>
+    <button id="clear">Clear</button>
+    <span class="divider"></span>
+    <label><input type="checkbox" id="numeric"> Numeric labels</label>
+    <label><input type="checkbox" id="expired"> Include expired</label>
+    <label><input type="checkbox" id="invalid"> Keep invalid IPs</label>
+  </header>
+
+  <main class="panes">
+    <section class="pane">
+      <div class="pane-header">
+        <h2>TotalFreedomMod ban file</h2>
+        <span id="format"></span>
+      </div>
+      <textarea id="input" spellcheck="false" placeholder="Paste a ban file here."></textarea>
+    </section>
+    <section class="pane">
+      <div class="pane-header">
+        <h2>Plex indefbans.yml</h2>
+      </div>
+      <textarea id="output" spellcheck="false" readonly placeholder="The converted file shows up here."></textarea>
+    </section>
+  </main>
+
+  <footer class="bar">
+    <span id="status">Open a ban file, drop one onto the window, or paste it on the left.</span>
+    <button id="warnings" disabled>Warnings (0)</button>
+    <button id="copy" disabled>Copy Output</button>
+    <button id="save" class="accent" disabled>Save indefbans.yml...</button>
+  </footer>
+
+  <dialog id="warnings-dialog">
+    <h2>Warnings</h2>
+    <ul id="warnings-list"></ul>
+    <form method="dialog"><button class="accent">Close</button></form>
+  </dialog>
+
+  <div class="drop-hint">Drop to open</div>
+</body>
+</html>
