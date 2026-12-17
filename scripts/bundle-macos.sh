@@ -52,7 +52,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key>
   <string>$short</string>
   <key>LSMinimumSystemVersion</key>
-  <string>12.0</string>
+  <string>13.0</string>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.utilities</string>
   <key>NSHighResolutionCapable</key>

@@ -19,10 +19,10 @@ Have a computer with an ARM chip, like a Snapdragon laptop or a Raspberry Pi? Ge
 | Your computer | Works on |
 | --- | --- |
 | Windows | Windows 10 and 11, on x64 or ARM. It needs Microsoft WebView2, which Windows 11 already has. If it's missing, IBConverter offers to install it. |
-| Mac | macOS 12 Monterey or newer, on Intel or Apple Silicon. |
+| Mac | macOS 13 Ventura or newer, on Intel or Apple Silicon. |
 | Linux | Any distribution with GTK 4.8 and WebKitGTK 2.40 or newer, on x64 or ARM, like Ubuntu 24.04+ and Debian 12+. |
 
-The command line versions run on Windows 10 and 11, macOS 12 or newer, and any Linux.
+The command line versions run on Windows 10 and 11, macOS 13 or newer, and any Linux.
 
 ## Opening it for the first time
 

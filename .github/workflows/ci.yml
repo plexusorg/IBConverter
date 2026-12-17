@@ -71,7 +71,7 @@ jobs:
         shell: bash
         env:
           CGO_ENABLED: ${{ matrix.cgo }}
-          MACOSX_DEPLOYMENT_TARGET: "12.0"
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
         run: |
           go build -tags production${{ matrix.tags }} -trimpath -ldflags="-s -w -X main.version=canary -X main.commit=${GITHUB_SHA::7} ${{ matrix.ldflags }}" -o "${{ matrix.output }}" .
 
