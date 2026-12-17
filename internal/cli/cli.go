@@ -14,26 +14,35 @@ import (
 	"github.com/plexusorg/IBConverter/internal/converter"
 )
 
-// VersionInfo holds the version, commit, and build date set with -ldflags.
+// VersionInfo holds the version, commit, and build date set with -ldflags. Version is a
+// release's tag ("v1.0.0"), "canary" for a CI build of master, or "dev" for a local build.
 type VersionInfo struct {
 	Version string
 	Commit  string
 	Date    string
 }
 
+// Name is the version as people see it: "v1.0.0", "Canary 0bde696", or "Dev".
+func (v VersionInfo) Name() string {
+	switch v.Version {
+	case "", "dev":
+		return "Dev"
+	case "canary":
+		if v.Commit == "" || v.Commit == "none" {
+			return "Canary"
+		}
+		return "Canary " + v.Commit
+	default:
+		return v.Version
+	}
+}
+
 func (v VersionInfo) String() string {
-	ver := v.Version
-	if ver == "" {
-		ver = "dev"
-	}
-	parts := []string{"IBConverter " + ver}
-	if v.Commit != "" && v.Commit != "none" {
-		parts = append(parts, "commit "+v.Commit)
-	}
+	s := "IBConverter " + v.Name()
 	if v.Date != "" && v.Date != "unknown" {
-		parts = append(parts, "built "+v.Date)
+		s += ", built " + v.Date
 	}
-	return strings.Join(parts, " ")
+	return s
 }
 
 // Run runs the CLI and returns the exit code. With no arguments, it converts stdin

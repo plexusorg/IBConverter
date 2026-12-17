@@ -22,6 +22,7 @@ var frontend embed.FS
 var icon []byte
 
 // Launcher returns a function that opens the GUI and blocks until the window is closed.
+// version is the version as people see it, such as "v1.0.0" or "Canary 0bde696".
 func Launcher(version string) func() error {
 	return func() error { return run(version) }
 }
@@ -42,12 +43,8 @@ func run(version string) error {
 		Mac:      application.MacOptions{ApplicationShouldTerminateAfterLastWindowClosed: true},
 	})
 
-	title := "IBConverter"
-	if version != "" && version != "dev" {
-		title += " " + version
-	}
 	opts := application.WebviewWindowOptions{
-		Title:          title,
+		Title:          "IBConverter " + version,
 		Width:          1280,
 		Height:         800,
 		MinWidth:       720,

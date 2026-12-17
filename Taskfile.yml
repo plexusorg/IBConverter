@@ -2,11 +2,10 @@
 version: '3'
 
 vars:
-  VERSION:
-    sh: git describe --tags --always --dirty 2>/dev/null || echo dev
+  VERSION: dev
   COMMIT:
     sh: git rev-parse --short HEAD 2>/dev/null || echo none
-  BUILD_DATE: '{{now | date "2006-01-02T15:04:05Z"}}'
+  BUILD_DATE: '{{(now).UTC.Format "2006-01-02T15:04:05Z"}}'
   LDFLAGS: >-
     -s -w
     -X main.version={{.VERSION}}
